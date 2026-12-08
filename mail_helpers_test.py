@@ -13,6 +13,7 @@ from mail_helpers import (
     parse_status_unseen,
     parse_fetch_stream,
     parse_fetch_payload,
+    rebuild_fetch_stream,
     parse_headers,
     make_snippet,
     decode_body,
@@ -25,18 +26,18 @@ from mail_helpers import (
 )
 
 
-def build_fetch_stream(entries):
-    """Build a realistic `* N FETCH (...)` stream.
+def build_fetch_data(entries):
+    """Build imaplib-shaped FETCH data: (line, literal) tuples + trailer bytes.
 
-    entries: list of (message_no, uid, flags, header_bytes, text_bytes)
+    entries: list of (seq, uid, flags, header_bytes, text_bytes)
     """
-    out = b""
-    for msg_no, uid, flags, hdr, txt in entries:
+    data = []
+    for seq, uid, flags, hdr, txt in entries:
         flags_str = " ".join(flags)
-        out += f"* {msg_no} FETCH (UID {uid} FLAGS ({flags_str}) BODY[HEADER] {{{len(hdr)}}}\r\n".encode()
-        out += hdr + f" BODY[TEXT]<0:500> {{{len(txt)}}}\r\n".encode()
-        out += txt + b")\r\n"
-    return out
+        data.append((f"{seq} (UID {uid} FLAGS ({flags_str}) BODY[HEADER] {{{len(hdr)}}}".encode(), hdr))
+        data.append((f" BODY[TEXT]<0:500> {{{len(txt)}}}".encode(), txt))
+        data.append(b")")
+    return data
 
 
 def run_tests():
@@ -75,16 +76,17 @@ def run_tests():
     assert_eq("unseen 0", parse_status_unseen(b"(UNSEEN 0)"), 0)
     assert_eq("no unseen", parse_status_unseen(b"(MESSAGES 100)"), None)
 
-    # ── parse_fetch_stream + parse_fetch_payload ──
-    print("\nparse_fetch_stream / parse_fetch_payload:")
+    # ── rebuild_fetch_stream + parse_fetch_stream + parse_fetch_payload ──
+    print("\nrebuild_fetch_stream / parse_fetch_stream / parse_fetch_payload:")
     hdr1 = b"From: a@example.com\r\nSubject: Hello\r\nDate: Mon, 1 Jun 2026 10:00:00 +0000\r\n"
     hdr2 = b"From: b@example.com\r\nSubject: World\r\n"
     txt1 = b"Hello there\nThis is the body."
     txt2 = b"Second body"
-    stream = build_fetch_stream([
+    data = build_fetch_data([
         (3, 105, ["\\Seen"], hdr1, txt1),
         (4, 106, [], hdr2, txt2),
     ])
+    stream = rebuild_fetch_stream(data)
     records = parse_fetch_stream(stream)
     assert_eq("two records", len(records), 2)
     assert_eq("message numbers", [r["message_no"] for r in records], [3, 4])
@@ -102,7 +104,7 @@ def run_tests():
 
     # A body containing a fake FETCH record must not confuse the parser.
     evil = b"* 99 FETCH (UID 777 FLAGS () BODY[HEADER] {5}\r\nfake)\r\n"
-    stream2 = build_fetch_stream([(1, 10, [], b"Subject: x\r\n", evil)])
+    stream2 = rebuild_fetch_stream(build_fetch_data([(1, 10, [], b"Subject: x\r\n", evil)]))
     records2 = parse_fetch_stream(stream2)
     assert_eq("evil literal: one record", len(records2), 1)
     p = parse_fetch_payload(records2[0]["payload"])
@@ -111,10 +113,22 @@ def run_tests():
 
     # A literal spanning the 500-byte cap boundary and containing CRLF.
     big = b"x\r\n" * 250  # 750 bytes
-    stream3 = build_fetch_stream([(1, 1, [], b"Subject: y\r\n", big)])
+    stream3 = rebuild_fetch_stream(build_fetch_data([(1, 1, [], b"Subject: y\r\n", big)]))
     p3 = parse_fetch_payload(parse_fetch_stream(stream3)[0]["payload"])
     assert_eq("big literal length", len(p3["items"]["BODY[TEXT]<0:500>"]), 750)
     assert_eq("big literal content", p3["items"]["BODY[TEXT]<0:500>"], big)
+
+    # Raw wire form (with `* N FETCH` framing) still parses.
+    raw = b"* 7 FETCH (UID 42 FLAGS () BODY[HEADER] {5}\r\nhello)\r\n"
+    praw = parse_fetch_payload(parse_fetch_stream(raw)[0]["payload"])
+    assert_eq("raw wire form uid", praw["uid"], 42)
+    assert_eq("raw wire form header", praw["items"]["BODY[HEADER]"], b"hello")
+
+    # No literals at all (FLAGS-only fetch).
+    flags_only = [b"1 (UID 9 FLAGS (\\Seen))"]
+    pfo = parse_fetch_payload(parse_fetch_stream(rebuild_fetch_stream(flags_only))[0]["payload"])
+    assert_eq("flags-only uid", pfo["uid"], 9)
+    assert_eq("flags-only flags", pfo["flags"], ["\\Seen"])
 
     # ── parse_headers ──
     print("\nparse_headers:")
@@ -182,20 +196,38 @@ def run_tests():
     # ── text_part_index / subtype / charset ──
     print("\ntext_part_index / text_part_subtype / text_part_charset:")
     s_plain = b'"(HEADER (...)) (TEXT (PLAIN (CHARSET UTF-8))) (APPLICATION (PDF (NAME "a.pdf")))"'
-    assert_eq("plain only -> part 1", text_part_index(s_plain), 1)
-    assert_eq("plain subtype", text_part_subtype(s_plain, 1), "plain")
-    assert_eq("plain charset", text_part_charset(s_plain, 1), "UTF-8")
+    assert_eq("plain only -> part 1", text_part_index(s_plain), "1")
+    assert_eq("plain subtype", text_part_subtype(s_plain, "1"), "plain")
+    assert_eq("plain charset", text_part_charset(s_plain, "1"), "UTF-8")
 
     s_mixed = b'"(HEADER (...)) (TEXT (HTML (CHARSET US-ASCII))) (TEXT (PLAIN (CHARSET ISO-8859-1)))"'
-    assert_eq("mixed -> prefer plain (part 2)", text_part_index(s_mixed), 2)
-    assert_eq("html subtype", text_part_subtype(s_mixed, 1), "html")
-    assert_eq("plain charset 2", text_part_charset(s_mixed, 2), "ISO-8859-1")
+    assert_eq("mixed -> prefer plain (part 2)", text_part_index(s_mixed), "2")
+    assert_eq("html subtype", text_part_subtype(s_mixed, "1"), "html")
+    assert_eq("plain charset 2", text_part_charset(s_mixed, "2"), "ISO-8859-1")
 
     s_html = b'"(HEADER (...)) (TEXT (HTML)) (APPLICATION (PDF))"'
-    assert_eq("html only -> part 1", text_part_index(s_html), 1)
+    assert_eq("html only -> part 1", text_part_index(s_html), "1")
 
     s_no_text = b'"(HEADER (...)) (APPLICATION (PDF (NAME "x.pdf"))) (IMAGE (PNG))"'
     assert_eq("no text part -> None", text_part_index(s_no_text), None)
+
+    # Nested: multipart/related (html + image) — the text part is 1.1.
+    s_related = (
+        b'"(HEADER (CONTENT-TYPE (MULTIPART (RELATED)))) '
+        b'(MULTIPART (RELATED) (TEXT (HTML (CHARSET US-ASCII))) '
+        b'(IMAGE (PNG (NAME \\"img.png\\"))))"'
+    )
+    assert_eq("related -> nested html 1.1", text_part_index(s_related), "1.1")
+    assert_eq("related nested subtype", text_part_subtype(s_related, "1.1"), "html")
+    assert_eq("related nested charset", text_part_charset(s_related, "1.1"), "US-ASCII")
+
+    # Nested: mixed > alternative (html, plain) — prefer the plain 1.2.
+    s_alt = (
+        b'"(HEADER (...)) (MULTIPART (MIXED) (TEXT (HTML)) '
+        b'(TEXT (PLAIN (CHARSET UTF-8))))"'
+    )
+    assert_eq("alternative -> prefer plain 1.2", text_part_index(s_alt), "1.2")
+    assert_eq("alternative nested charset", text_part_charset(s_alt, "1.2"), "UTF-8")
 
     # ── attachment_names ──
     print("\nattachment_names:")
@@ -205,6 +237,23 @@ def run_tests():
               ["a.pdf", "b.bin"])
     assert_eq("no attachments", attachment_names(s_mixed), [])
     assert_eq("empty structure", attachment_names(b""), [])
+    assert_eq("nested attachments", attachment_names(s_related), ["img.png"])
+
+    # Unbalanced paren inside a quoted filename must not break the split.
+    s_paren = (
+        b'"(HEADER (...)) (APPLICATION (PDF (NAME \\"file (draft.pdf\\"))) '
+        b'(TEXT (PLAIN))"'
+    )
+    assert_eq("paren filename: parts split", len(parse_structure(s_paren)), 3)
+    assert_eq("paren filename: name", attachment_names(s_paren), ["file (draft.pdf"])
+    assert_eq("paren filename: text part still found", text_part_index(s_paren), "2")
+
+    # Two such attachments: both names survive.
+    s_paren2 = (
+        b'"(HEADER (...)) (APPLICATION (PDF (NAME \\"a (1).pdf\\"))) '
+        b'(APPLICATION (PDF (NAME \\"b (2).pdf\\")))"'
+    )
+    assert_eq("two paren filenames", attachment_names(s_paren2), ["a (1).pdf", "b (2).pdf"])
 
     print(f"\nResults: {passed} passed, {failed} failed")
     return failed == 0

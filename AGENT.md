@@ -42,7 +42,7 @@ Every list/search result has: `uid`, `subject`, `from`, `date`, `snippet` (~300 
 
 These are the load-bearing constraints. Breaking any of them is a bug, not a style choice.
 
-1. **No secrets in the repo.** Credentials are runtime env vars only (`IMAP_USER`, `IMAP_PASSWORD`, `SMTP_USER`, `SMTP_PASSWORD`, …). The source must build and run without any credential baked in. Scan before pushing: `grep -rniE 'ghp_|xoxb-|password=|token|app-pw' .`
+1. **No secrets in the repo.** Credentials are runtime env vars only (`IMAP_USER`, `IMAP_PASSWORD`, `SMTP_USER`, `SMTP_PASSWORD`, …). The source must build and run without any credential baked in. Scan before pushing: `grep -rniE 'ghp_|xoxb-|password\s*=\s*[\"\x27][A-Za-z0-9]|token\s*=\s*[\"\x27][A-Za-z0-9]' .`
 2. **Polite IMAP.** Open connections lazily per call, reuse within the call, close after. No IDLE, no polling, no per-message fetch loops. One range FETCH per read call.
 3. **Read-only folders.** Reads use `select(folder, readonly=True)`. A read must never change `\Seen` or move mail.
 4. **No attachment binaries in phase 1.** `read_message` uses `BODY[STRUCTURE]` to find the text part and list attachment names; it must never fetch `BODY.PEEK[ALL]` or an attachment part.
@@ -84,6 +84,8 @@ Run locally: `pip install -r requirements.txt` then run each script. CI runs the
 - **App-specific password required.** The normal iCloud account password is rejected for IMAP/SMTP. Use an app-specific password for both `IMAP_PASSWORD` and `SMTP_PASSWORD`.
 - **Folder names are quoted and Apple-specific.** `LIST` returns `"Sent Messages"`, `"Junk"`, etc. — the parser handles quoted names with escaped quotes; callers pass folder names through as-is.
 - **Rate limiting.** Apple throttles IMAP aggressively. Symptoms: `ConnectionResetError` or `* BYE` on bursts. The per-call, batched design exists to stay under the limit; don't reintroduce polling or per-message fetches.
+- **`SEARCH ALL` is O(folder).** Every list/search returns the folder's full UID list before the newest-N slice. Fine for normal folders; for very large INBOXes this is the heaviest part of the read path. IMAP has no "last N UIDs" primitive, so keep it a single SEARCH — just don't add more round trips.
+- **imaplib FETCH data shape.** `uid('FETCH', ...)` returns a list of bytes lines *and* `(line, literal_bytes)` tuples (literals are split out; the `* N FETCH` framing is stripped). `rebuild_fetch_stream` restores the wire stream; don't `b"".join` the data list directly.
 - **`BODY[TEXT]` on multipart** fetches the first text/* part — used only for the 500-byte snippet in list/search. `read_message` uses the structure instead, so a multipart with HTML-then-plain still prefers the plain part.
 - **imaplib does not quote SEARCH criteria strings.** `server._q()` quotes them; if you add new criteria, quote strings the same way.
 

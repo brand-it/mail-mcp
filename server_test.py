@@ -1,7 +1,8 @@
 """Unit tests for server.py — the five MCP tools with IMAP/SMTP fully mocked.
 
 No network: FakeIMAP stands in for imaplib.IMAP4_SSL and FakeSMTP for
-smtplib.SMTP; canned responses are hand-built byte streams.
+smtplib.SMTP; canned responses mirror imaplib's real data shape (literals
+arrive as (line, literal_bytes) tuples, `* N FETCH` framing is stripped).
 
 Usage:
     python server_test.py
@@ -24,15 +25,21 @@ LIST_LINES = [
 ]
 
 
-def build_fetch_stream(entries):
-    """entries: list of (message_no, uid, flags, header_bytes, text_bytes)."""
-    out = b""
-    for msg_no, uid, flags, hdr, txt in entries:
+def build_fetch_data(entries):
+    """Build imaplib-shaped FETCH data (list of bytes / (line, literal) tuples).
+
+    imaplib strips the `* N FETCH` framing and the CRLFs, and splits each
+    literal into a (line, literal_bytes) tuple — this mirrors that shape.
+
+    entries: list of (seq, uid, flags, header_bytes, text_bytes)
+    """
+    data = []
+    for seq, uid, flags, hdr, txt in entries:
         flags_str = " ".join(flags)
-        out += f"* {msg_no} FETCH (UID {uid} FLAGS ({flags_str}) BODY[HEADER] {{{len(hdr)}}}\r\n".encode()
-        out += hdr + f" BODY[TEXT]<0:500> {{{len(txt)}}}\r\n".encode()
-        out += txt + b")\r\n"
-    return out
+        data.append((f"{seq} (UID {uid} FLAGS ({flags_str}) BODY[HEADER] {{{len(hdr)}}}".encode(), hdr))
+        data.append((f" BODY[TEXT]<0:500> {{{len(txt)}}}".encode(), txt))
+        data.append(b")")
+    return data
 
 
 HDR = {
@@ -41,7 +48,7 @@ HDR = {
     107: b"From: carol@example.com\r\nSubject: =?UTF-8?B?Q29uZmVyZW5jZSBpbnZpdGU?=\r\nDate: Wed, 03 Jun 2026 09:00:00 +0000\r\n",
 }
 
-LIST_STREAM = build_fetch_stream([
+LIST_DATA = build_fetch_data([
     (1, 105, ["\\Seen"], HDR[105], b"Old body one."),
     (2, 106, ["\\Flagged"], HDR[106], b"Body two " * 40),  # long -> snippet truncated
     (3, 107, [], HDR[107], b"Body three"),
@@ -54,45 +61,58 @@ STRUCT_WIRE = (
     b'(TEXT (HTML (CHARSET US-ASCII))) '
     b'(APPLICATION (PDF (NAME \\"report.pdf\\")))"'
 )
-STRUCT_STREAM = (
-    f"* 1 FETCH (UID 105 FLAGS () BODY[HEADER] {{{len(HDR[105])}}}\r\n".encode()
-    + HDR[105]
-    + b" BODY[STRUCTURE] " + STRUCT_WIRE + b"\r\n)\r\n"
-)
+STRUCT_DATA = [
+    (f"1 (UID 105 FLAGS () BODY[HEADER] {{{len(HDR[105])}}}".encode(), HDR[105]),
+    b" BODY[STRUCTURE] " + STRUCT_WIRE + b")",
+]
 PLAIN_BODY = b"Hello, plain body.\r\n"
-PART_STREAM = (
-    f"* 1 FETCH (UID 105 BODY[1] {{{len(PLAIN_BODY)}}}\r\n".encode()
-    + PLAIN_BODY + b")\r\n"
-)
+PART_DATA = [
+    (f"1 (UID 105 BODY[1] {{{len(PLAIN_BODY)}}}".encode(), PLAIN_BODY),
+    b")",
+]
 # Structure with only an HTML text part.
 STRUCT_HTML_WIRE = (
     b'"(HEADER (CONTENT-TYPE (MULTIPART (MIXED)))) '
     b'(TEXT (HTML (CHARSET US-ASCII))) '
     b'(APPLICATION (PDF (NAME \\"x.pdf\\")))"'
 )
-STRUCT_HTML_STREAM = (
-    f"* 1 FETCH (UID 105 FLAGS () BODY[HEADER] {{{len(HDR[105])}}}\r\n".encode()
-    + HDR[105]
-    + b" BODY[STRUCTURE] " + STRUCT_HTML_WIRE + b"\r\n)\r\n"
-)
+STRUCT_HTML_DATA = [
+    (f"1 (UID 105 FLAGS () BODY[HEADER] {{{len(HDR[105])}}}".encode(), HDR[105]),
+    b" BODY[STRUCTURE] " + STRUCT_HTML_WIRE + b")",
+]
 HTML_BODY = b"<html><body><p>Hi <b>there</b></p></body></html>"
-PART_HTML_STREAM = (
-    f"* 1 FETCH (UID 105 BODY[1] {{{len(HTML_BODY)}}}\r\n".encode()
-    + HTML_BODY + b")\r\n"
+PART_HTML_DATA = [
+    (f"1 (UID 105 BODY[1] {{{len(HTML_BODY)}}}".encode(), HTML_BODY),
+    b")",
+]
+# Nested: multipart/related (html + image) as part 1, pdf as part 2.
+STRUCT_NESTED_WIRE = (
+    b'"(HEADER (CONTENT-TYPE (MULTIPART (RELATED)))) '
+    b'(MULTIPART (RELATED) (TEXT (HTML (CHARSET US-ASCII))) '
+    b'(IMAGE (PNG (NAME \\"img.png\\")))) '
+    b'(APPLICATION (PDF (NAME \\"report.pdf\\")))"'
 )
+STRUCT_NESTED_DATA = [
+    (f"1 (UID 105 FLAGS () BODY[HEADER] {{{len(HDR[105])}}}".encode(), HDR[105]),
+    b" BODY[STRUCTURE] " + STRUCT_NESTED_WIRE + b")",
+]
+PART_NESTED_DATA = [
+    (f"1 (UID 105 BODY[1.1] {{{len(HTML_BODY)}}}".encode(), HTML_BODY),
+    b")",
+]
 
 
 class FakeIMAP:
     """Stands in for imaplib.IMAP4_SSL; records every command it gets."""
 
     def __init__(self, uids=(), list_lines=LIST_LINES, unseen=None,
-                 structure=STRUCT_STREAM, part=PART_STREAM, list_stream=LIST_STREAM):
+                 structure=STRUCT_DATA, part=PART_DATA, list_data=LIST_DATA):
         self.uids = list(uids)
         self.list_lines = list(list_lines)
         self.unseen = unseen or {}
         self.structure = structure
         self.part = part
-        self.list_stream = list_stream
+        self.list_data = list_data
         self.commands = []
 
     def select(self, folder, readonly=False):
@@ -115,10 +135,10 @@ class FakeIMAP:
         if cmd == "FETCH":
             spec = args[1]
             if "STRUCTURE" in spec:
-                return ("OK", [self.structure])
-            if re.match(r"BODY\.PEEK\[\d+\]", spec):
-                return ("OK", [self.part])
-            return ("OK", [self.list_stream])
+                return ("OK", self.structure)
+            if re.match(r"BODY\.PEEK\[[\d.]+\]", spec):
+                return ("OK", self.part)
+            return ("OK", self.list_data)
         raise AssertionError(f"unexpected uid command: {cmd} {args}")
 
     def logout(self):
@@ -126,7 +146,7 @@ class FakeIMAP:
 
 
 class FakeSMTP:
-    def __init__(self, host, port):
+    def __init__(self, host, port, timeout=None):
         self.host, self.port = host, port
         self.tls = False
         self.logged_in = None
@@ -187,6 +207,7 @@ def run_tests():
     assert_eq("Drafts unread", folders[2]["unread"], 1)
     assert_true("status called per folder",
                 sum(1 for c in f.commands if c[0] == "status") == 4)
+    assert_eq("logged out", f.commands[-1], ("logout",))
 
     # ── list_messages ──
     print("\nlist_messages:")
@@ -262,7 +283,7 @@ def run_tests():
               ["(UID FLAGS BODY.PEEK[HEADER] BODY.PEEK[STRUCTURE])", "BODY.PEEK[1]"])
 
     # HTML-only message: tags stripped, is_html True.
-    fake = FakeIMAP(structure=STRUCT_HTML_STREAM, part=PART_HTML_STREAM)
+    fake = FakeIMAP(structure=STRUCT_HTML_DATA, part=PART_HTML_DATA)
     with with_fake(fake):
         msg = server.read_message(105)
     assert_true("html body has no tags", "<" not in msg["body"])
@@ -271,8 +292,19 @@ def run_tests():
     assert_eq("html is_html", msg["is_html"], True)
     assert_eq("html attachment", msg["attachments"], ["x.pdf"])
 
+    # Nested multipart/related: the text part is 1.1 (html), fetched dotted.
+    fake = FakeIMAP(structure=STRUCT_NESTED_DATA, part=PART_NESTED_DATA)
+    with with_fake(fake) as f:
+        msg = server.read_message(105)
+    assert_eq("nested part fetched dotted",
+              [c[3] for c in f.commands if c[0] == "uid" and c[1] == "FETCH"][1],
+              "BODY.PEEK[1.1]")
+    assert_eq("nested is_html", msg["is_html"], True)
+    assert_true("nested text kept", "Hi" in msg["body"])
+    assert_eq("nested attachments", msg["attachments"], ["img.png", "report.pdf"])
+
     # Not found: server returns no FETCH records.
-    fake = FakeIMAP(structure=b"", part=b"")
+    fake = FakeIMAP(structure=[], part=[])
     with with_fake(fake):
         try:
             server.read_message(999)

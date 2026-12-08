@@ -43,26 +43,23 @@ def parse_status_unseen(line: bytes | str) -> int | None:
 # ── IMAP UID FETCH parsing ─────────────────────────────────────────────────────
 
 def parse_fetch_stream(stream: bytes) -> list[dict]:
-    """Split a raw FETCH response stream into per-message records.
+    """Split a FETCH response stream into per-message records.
 
-    The stream is a concatenation of `* <n> FETCH (...)` lines (as returned
-    by imaplib, where literals are split across lines). Returns
-    [{"message_no": int, "payload": bytes}, ...] where payload is the content
-    between the record's outer parens. Literals ({N} followed by N bytes) and
-    quoted strings are consumed, not treated as structure.
+    The stream is a concatenation of `<n> FETCH (...)` records, either raw
+    wire form (`* 3 FETCH (...)`) or the imaplib-rebuilt form (`3 (...)`,
+    see rebuild_fetch_stream). Returns [{"message_no": int, "payload":
+    bytes}, ...] where payload is the content between the record's outer
+    parens. Literals ({N} followed by N bytes) and quoted strings are
+    consumed, not treated as structure.
     """
     records = []
     pos = 0
     n = len(stream)
     while pos < n:
-        i = stream.find(b"* ", pos)
-        if i < 0:
-            break
-        m = re.match(rb"\* (\d+) FETCH \(", stream[i:])
+        m = re.match(rb"[ \t\r\n]*(?:\* )?(\d+)(?: FETCH)? \(", stream[pos:])
         if not m:
-            pos = i + 2
-            continue
-        start = i + m.end()
+            break
+        start = pos + m.end()
         depth = 1
         p = start
         while p < n and depth > 0:
@@ -91,6 +88,24 @@ def parse_fetch_stream(stream: bytes) -> list[dict]:
         records.append({"message_no": int(m.group(1)), "payload": stream[start:p - 1]})
         pos = p
     return records
+
+
+def rebuild_fetch_stream(data) -> bytes:
+    """Rebuild the wire stream from imaplib's FETCH response data list.
+
+    imaplib returns each FETCH response as a list whose elements are either
+    bytes (a line) or a (line, literal_bytes) tuple: the line up to the {N}
+    marker and the N literal bytes, with CRLF stripped. Re-adding the CRLF
+    imaplib consumed restores the original stream for parse_fetch_stream.
+    """
+    out = []
+    for item in data:
+        if isinstance(item, tuple):
+            line, literal = item
+            out.append(line + b"\r\n" + literal)
+        else:
+            out.append(bytes(item) + b"\r\n")
+    return b"".join(out)
 
 
 def parse_fetch_payload(payload: bytes) -> dict:
@@ -237,13 +252,56 @@ def strip_html(html_text: str) -> str:
 
 # ── BODY[STRUCTURE] parsing ────────────────────────────────────────────────────
 
+def _skip_quoted(s: str, i: int) -> int:
+    """s[i] == '"': return the index just past the closing quote."""
+    j = i + 1
+    n = len(s)
+    while j < n:
+        if s[j] == "\\":
+            j += 2
+            continue
+        if s[j] == '"':
+            break
+        j += 1
+    return j + 1
+
+
+def _top_groups(s: str) -> list[str]:
+    """Top-level parenthesized groups within s, quote-aware (a quoted
+    filename may contain unbalanced parens)."""
+    groups = []
+    i = 0
+    n = len(s)
+    while i < n:
+        c = s[i]
+        if c == '"':
+            i = _skip_quoted(s, i)
+        elif c == "(":
+            depth = 1
+            j = i + 1
+            while j < n and depth > 0:
+                if s[j] == '"':
+                    j = _skip_quoted(s, j)
+                    continue
+                if s[j] == "(":
+                    depth += 1
+                elif s[j] == ")":
+                    depth -= 1
+                j += 1
+            groups.append(s[i:j])
+            i = j
+        else:
+            i += 1
+    return groups
+
+
 def parse_structure(structure_bytes: bytes) -> list[str]:
     """Parse a BODY[STRUCTURE] value into the top-level part specs.
 
     The server wraps the structure in a quoted string:
         "(HEADER (...)) (TEXT (PLAIN (CHARSET US-ASCII))) (APPLICATION (PDF (NAME \"x.pdf\")))"
     Returns the top-level element strings, e.g.
-        ["HEADER (...)", "TEXT (PLAIN ...)", "APPLICATION (PDF (NAME \"x.pdf\"))"]
+        ["(HEADER (...))", "(TEXT (...))", "(APPLICATION (...))"]
     parts[0] is the HEADER pseudo-part; the rest are the MIME parts, whose
     part numbers match BODY.PEEK[n] (see text_part_index).
     """
@@ -254,24 +312,7 @@ def parse_structure(structure_bytes: bytes) -> list[str]:
     # between the outer quotes (still escaped); direct callers may pass
     # the quoted form.
     s = s.replace('\\"', '"').replace("\\\\", "\\")
-    parts = []
-    i = 0
-    n = len(s)
-    while i < n:
-        if s[i] == "(":
-            depth = 1
-            j = i + 1
-            while j < n and depth > 0:
-                if s[j] == "(":
-                    depth += 1
-                elif s[j] == ")":
-                    depth -= 1
-                j += 1
-            parts.append(s[i:j])
-            i = j
-        else:
-            i += 1
-    return parts
+    return _top_groups(s)
 
 
 def _part_offset(parts: list[str]) -> int:
@@ -279,65 +320,111 @@ def _part_offset(parts: list[str]) -> int:
     return 0 if parts and parts[0].startswith("(HEADER") else 1
 
 
-def text_part_index(structure_bytes: bytes) -> int | None:
-    """1-based part number of the preferred text part, or None.
+def _part_type(spec: str) -> str:
+    """'TEXT' | 'MULTIPART' | 'APPLICATION' | ... for a part spec."""
+    m = re.match(r"\(\s*(\w+)", spec)
+    return m.group(1).upper() if m else ""
 
-    Prefers text/plain, else the first text/* part. The number matches the
-    spec for BODY.PEEK[n].
+
+def _part_subtype(spec: str) -> str:
+    """'PLAIN' | 'HTML' | 'ALTERNATIVE' | 'PDF' | ... for a part spec."""
+    m = re.match(r"\(\s*\w+\s*\(\s*(\w+)", spec)
+    return m.group(1).upper() if m else ""
+
+
+def _find_part(structure_bytes: bytes, part_no) -> str | None:
+    """Resolve a (possibly dotted) part number to its spec string, or None."""
+    parts = parse_structure(structure_bytes)
+    if not parts:
+        return None
+    segs = str(part_no).split(".")
+    idx = int(segs[0]) - _part_offset(parts)
+    if idx < 0 or idx >= len(parts):
+        return None
+    spec = parts[idx]
+    for s in segs[1:]:
+        children = _top_groups(spec[1:-1])
+        start = 1 if _part_type(spec) == "MULTIPART" else 0
+        # For multipart, children[0] is the subtype group, so part n is
+        # children[n]; for a plain part, part n is children[n-1].
+        k = int(s) if start else int(s) - 1
+        if k < start or k >= len(children):
+            return None
+        spec = children[k]
+    return spec
+
+
+def _collect_text_parts(spec: str, part_no: str, out: list) -> None:
+    """Collect (part_no, subtype) for every text part under spec, walking
+    nested multipart/alternative and multipart/related."""
+    t = _part_type(spec)
+    if t == "TEXT":
+        out.append((part_no, _part_subtype(spec)))
+    elif t == "MULTIPART":
+        children = _top_groups(spec[1:-1])[1:]  # skip the subtype group
+        for k, child in enumerate(children, 1):
+            _collect_text_parts(child, f"{part_no}.{k}", out)
+
+
+def text_part_index(structure_bytes: bytes) -> str | None:
+    """Part number (possibly dotted, e.g. '1.2') of the preferred text part,
+    or None. Prefers text/plain, else the first text/* part. The number
+    matches the spec for BODY.PEEK[n].
     """
     parts = parse_structure(structure_bytes)
     if not parts:
         return None
     offset = _part_offset(parts)
-    first_text = None
+    candidates: list[tuple[str, str]] = []
     for idx, part in enumerate(parts):
         if part.startswith("(HEADER"):
             continue
-        if part.startswith("(TEXT"):
-            if "(PLAIN" in part.upper():
-                return idx + offset
-            if first_text is None:
-                first_text = idx + offset
-    return first_text
+        _collect_text_parts(part, str(idx + offset), candidates)
+    for no, sub in candidates:
+        if sub == "PLAIN":
+            return no
+    return candidates[0][0] if candidates else None
 
 
-def text_part_subtype(structure_bytes: bytes, part_no: int) -> str:
+def text_part_subtype(structure_bytes: bytes, part_no) -> str:
     """'plain' | 'html' | 'text' for the given part number."""
-    parts = parse_structure(structure_bytes)
-    if not parts:
+    spec = _find_part(structure_bytes, part_no)
+    if not spec:
         return "text"
-    offset = _part_offset(parts)
-    for idx, part in enumerate(parts):
-        if idx + offset == part_no:
-            u = part.upper()
-            if "(HTML" in u:
-                return "html"
-            if "(PLAIN" in u:
-                return "plain"
-            return "text"
-    return "text"
+    sub = _part_subtype(spec).lower()
+    return sub if sub in ("plain", "html") else "text"
 
 
-def text_part_charset(structure_bytes: bytes, part_no: int) -> str | None:
+def text_part_charset(structure_bytes: bytes, part_no) -> str | None:
     """CHARSET of the given part, or None."""
-    parts = parse_structure(structure_bytes)
-    if not parts:
+    spec = _find_part(structure_bytes, part_no)
+    if not spec:
         return None
-    offset = _part_offset(parts)
-    for idx, part in enumerate(parts):
-        if idx + offset == part_no:
-            m = re.search(r"CHARSET\s+([A-Za-z0-9._-]+)", part, re.IGNORECASE)
-            return m.group(1) if m else None
-    return None
+    m = re.search(r"CHARSET\s+([A-Za-z0-9._-]+)", spec, re.IGNORECASE)
+    return m.group(1) if m else None
+
+
+def _collect_names(spec: str, out: list) -> None:
+    t = _part_type(spec)
+    if t == "MULTIPART":
+        # A multipart part's own parameters live in the subtype group only;
+        # the children are separate parts.
+        groups = _top_groups(spec[1:-1])
+        scope = groups[0] if groups else ""
+        for child in groups[1:]:
+            _collect_names(child, out)
+    else:
+        scope = spec
+    m = re.search(r'\bNAME\s+"([^"]*)"', scope) or re.search(r"\bNAME\s+([A-Za-z0-9._-]+)", scope)
+    if m:
+        out.append(m.group(1))
 
 
 def attachment_names(structure_bytes: bytes) -> list[str]:
     """Attachment filenames from a BODY[STRUCTURE] value (content not fetched)."""
-    names = []
+    names: list[str] = []
     for part in parse_structure(structure_bytes):
         if part.startswith("(HEADER"):
             continue
-        m = re.search(r'NAME\s+"([^"]*)"', part) or re.search(r"NAME\s+([A-Za-z0-9._-]+)", part)
-        if m:
-            names.append(m.group(1))
+        _collect_names(part, names)
     return names

@@ -2,6 +2,7 @@ import os
 import logging
 import imaplib
 import smtplib
+from contextlib import contextmanager
 from email.message import EmailMessage
 from email.utils import make_msgid
 from mcp.server.fastmcp import FastMCP
@@ -11,6 +12,7 @@ from mail_helpers import (
     parse_status_unseen,
     parse_fetch_stream,
     parse_fetch_payload,
+    rebuild_fetch_stream,
     parse_headers,
     make_snippet,
     decode_body,
@@ -39,6 +41,8 @@ SMTP_PASSWORD = os.environ.get("SMTP_PASSWORD", IMAP_PASSWORD)
 DEFAULT_FOLDER = "INBOX"
 DEFAULT_LIMIT = 20
 MAX_LIMIT = 100
+# Socket timeout for IMAP/SMTP so a dead network can't hang a tool call.
+IO_TIMEOUT = 30
 
 # ── FastMCP server ──────────────────────────────────────────────────────────────
 
@@ -53,9 +57,22 @@ def get_client() -> imaplib.IMAP4_SSL:
     Opened lazily per tool call and closed when the call ends; Apple
     rate-limits IMAP, so nothing here polls or keeps connections open.
     """
-    client = imaplib.IMAP4_SSL(IMAP_HOST, IMAP_PORT)
+    client = imaplib.IMAP4_SSL(IMAP_HOST, IMAP_PORT, timeout=IO_TIMEOUT)
     client.login(IMAP_USER, IMAP_PASSWORD)
     return client
+
+
+@contextmanager
+def imap_session():
+    """An authenticated IMAP connection, logged out when the call ends."""
+    client = get_client()
+    try:
+        yield client
+    finally:
+        try:
+            client.logout()
+        except Exception:
+            pass
 
 
 def connect_check() -> None:
@@ -100,7 +117,7 @@ def _fetch_messages(client, uids: list[int]) -> list[dict]:
     )
     if status != "OK":
         raise RuntimeError(f"FETCH failed: {data}")
-    stream = b"".join(data)
+    stream = rebuild_fetch_stream(data)
     wanted = set(uids)
     results = []
     for record in parse_fetch_stream(stream):
@@ -141,23 +158,23 @@ def list_folders() -> list[dict]:
         List of {"name", "unread"} dicts, in server order. `unread` is the
         unseen-message count, or None when the server does not report it.
     """
-    client = get_client()
-    status, data = client.list()
-    if status != "OK":
-        raise RuntimeError(f"LIST failed: {data}")
-    folders = []
-    for line in data:
-        if not isinstance(line, (bytes, bytearray)) or not line:
-            continue
-        info = parse_list_line(line)
-        unread = None
-        try:
-            s, sdata = client.status(info["name"], "(UNSEEN)")
-            if s == "OK" and sdata:
-                unread = parse_status_unseen(sdata[0])
-        except Exception:
-            pass
-        folders.append({"name": info["name"], "unread": unread})
+    with imap_session() as client:
+        status, data = client.list()
+        if status != "OK":
+            raise RuntimeError(f"LIST failed: {data}")
+        folders = []
+        for line in data:
+            if not isinstance(line, (bytes, bytearray)) or not line:
+                continue
+            info = parse_list_line(line)
+            unread = None
+            try:
+                s, sdata = client.status(info["name"], "(UNSEEN)")
+                if s == "OK" and sdata:
+                    unread = parse_status_unseen(sdata[0])
+            except Exception:
+                pass
+            folders.append({"name": info["name"], "unread": unread})
     logger.info(f"Listed {len(folders)} folders")
     return folders
 
@@ -175,10 +192,10 @@ def list_messages(folder: str = DEFAULT_FOLDER, limit: int = DEFAULT_LIMIT) -> l
         "flagged", "unread"} dicts.
     """
     limit = max(1, min(int(limit), MAX_LIMIT))
-    client = get_client()
-    _select(client, folder)
-    uids = _search_uids(client, ["ALL"])[-limit:]
-    result = _fetch_messages(client, uids)
+    with imap_session() as client:
+        _select(client, folder)
+        uids = _search_uids(client, ["ALL"])[-limit:]
+        result = _fetch_messages(client, uids)
     logger.info(f"Listed {len(result)} messages from {folder}")
     return result
 
@@ -222,10 +239,10 @@ def search_messages(
         criteria.append("UNSEEN")
     if not criteria:
         criteria = ["ALL"]
-    client = get_client()
-    _select(client, folder)
-    uids = _search_uids(client, criteria)[-limit:]
-    result = _fetch_messages(client, uids)
+    with imap_session() as client:
+        _select(client, folder)
+        uids = _search_uids(client, criteria)[-limit:]
+        result = _fetch_messages(client, uids)
     logger.info(f"Search in {folder} returned {len(result)} messages")
     return result
 
@@ -244,40 +261,40 @@ def read_message(uid: int, folder: str = DEFAULT_FOLDER) -> dict:
         preferred; HTML with tags stripped otherwise). `attachments` lists
         attachment filenames; their content is not fetched.
     """
-    client = get_client()
-    _select(client, folder)
-    status, data = client.uid(
-        "FETCH", str(uid),
-        "(UID FLAGS BODY.PEEK[HEADER] BODY.PEEK[STRUCTURE])",
-    )
-    if status != "OK":
-        raise RuntimeError(f"FETCH failed: {data}")
-    records = parse_fetch_stream(b"".join(data))
-    if not records:
-        raise RuntimeError(f"Message not found: uid {uid} in {folder}")
-    payload = parse_fetch_payload(records[0]["payload"])
-    if payload["uid"] != uid:
-        raise RuntimeError(f"Message not found: uid {uid} in {folder}")
-    headers = parse_headers(payload["items"].get("BODY[HEADER]", b""))
-    structure = payload["items"].get("BODY[STRUCTURE]", b"")
+    with imap_session() as client:
+        _select(client, folder)
+        status, data = client.uid(
+            "FETCH", str(uid),
+            "(UID FLAGS BODY.PEEK[HEADER] BODY.PEEK[STRUCTURE])",
+        )
+        if status != "OK":
+            raise RuntimeError(f"FETCH failed: {data}")
+        records = parse_fetch_stream(rebuild_fetch_stream(data))
+        if not records:
+            raise RuntimeError(f"Message not found: uid {uid} in {folder}")
+        payload = parse_fetch_payload(records[0]["payload"])
+        if payload["uid"] != uid:
+            raise RuntimeError(f"Message not found: uid {uid} in {folder}")
+        headers = parse_headers(payload["items"].get("BODY[HEADER]", b""))
+        structure = payload["items"].get("BODY[STRUCTURE]", b"")
 
-    # Fetch only the text part (never the attachment binaries).
-    body = ""
-    is_html = False
-    part_no = text_part_index(structure)
-    if part_no is not None:
-        status, pdata = client.uid("FETCH", str(uid), f"BODY.PEEK[{part_no}]")
-        if status == "OK":
-            precs = parse_fetch_stream(b"".join(pdata))
-            if precs:
-                ppayload = parse_fetch_payload(precs[0]["payload"])
-                raw = ppayload["items"].get(f"BODY[{part_no}]", b"")
-                text = decode_body(raw, text_part_charset(structure, part_no))
-                if text_part_subtype(structure, part_no) == "html":
-                    body = strip_html(text)
-                    is_html = True
-                else:
-                    body = text
+        # Fetch only the text part (never the attachment binaries).
+        body = ""
+        is_html = False
+        part_no = text_part_index(structure)
+        if part_no is not None:
+            status, pdata = client.uid("FETCH", str(uid), f"BODY.PEEK[{part_no}]")
+            if status == "OK":
+                precs = parse_fetch_stream(rebuild_fetch_stream(pdata))
+                if precs:
+                    ppayload = parse_fetch_payload(precs[0]["payload"])
+                    raw = ppayload["items"].get(f"BODY[{part_no}]", b"")
+                    text = decode_body(raw, text_part_charset(structure, part_no))
+                    if text_part_subtype(structure, part_no) == "html":
+                        body = strip_html(text)
+                        is_html = True
+                    else:
+                        body = text
 
     result = {
         "uid": uid,
@@ -333,7 +350,7 @@ def send_message(
     domain = SMTP_USER.rsplit("@", 1)[-1] if "@" in SMTP_USER else "localhost"
     msg["Message-ID"] = make_msgid(domain=domain)
 
-    client = smtplib.SMTP(SMTP_HOST, SMTP_PORT)
+    client = smtplib.SMTP(SMTP_HOST, SMTP_PORT, timeout=IO_TIMEOUT)
     try:
         client.starttls()
         client.login(SMTP_USER, SMTP_PASSWORD)
