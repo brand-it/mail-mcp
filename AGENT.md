@@ -1,0 +1,112 @@
+# AGENT.md — mail-mcp
+
+Read this before working on the project. It explains how the system works end to end, the invariants that must hold, and how to verify your changes.
+
+## What this is
+
+`mail-mcp` is an **MCP (Model Context Protocol) server** that reads and sends mail over **IMAP/SMTP**. It is built for iCloud (IMAP `imap.mail.me.com:993`, SMTP `smtp.mail.me.com:587` STARTTLS) but works with any IMAP/SMTP backend. It exposes five tools — `list_folders`, `list_messages`, `search_messages`, `read_message`, `send_message` — and serves the **streamable-HTTP** MCP transport on port `13082`.
+
+An MCP *client* (an LLM harness, an MCP gateway, LibreChat, etc.) connects to the server's URL and calls the tools. The server talks to the mail servers using Python's stdlib `imaplib` (IMAP4_SSL), `smtplib`, and `email` — no third-party protocol library. This repo is the *server*; it is not a client.
+
+## Data flow
+
+```
+MCP client (gateway / LLM)
+   │  streamable-HTTP, POST /mcp
+   ▼
+server.py  ── FastMCP("icloud-mail") ── @mcp.tool() functions
+   │  imaplib.IMAP4_SSL (IMAP_HOST, IMAP_USER, IMAP_PASSWORD)
+   │  smtplib.SMTP + STARTTLS (SMTP_HOST, SMTP_USER, SMTP_PASSWORD)
+   ▼
+Mail servers (iCloud)  ──  a named folder (default INBOX)
+```
+
+- On startup `server.py` verifies the IMAP login (`connect_check`) and **exits 1** if it fails. This is what makes the container's healthcheck meaningful — bad credentials = unhealthy container, not a silent running process.
+- Each tool call opens a fresh `get_client()` (a new `IMAP4_SSL` connection) and closes it when the call ends. There is no connection pool and no IDLE — Apple rate-limits IMAP, so the server never polls.
+- Folders are opened read-only (`select(folder, readonly=True)` → EXAMINE) so reads never set `\Seen`.
+- Reads are batched: one `UID SEARCH` + one range `UID FETCH` per tool call, not one request per message.
+
+## The five tools (behavior contract)
+
+| Tool | Required | Notes |
+|---|---|---|
+| `list_folders` | — | `LIST` + per-folder `STATUS (UNSEEN)`. Returns `{name, unread}`; `unread` is None when the server doesn't report it. |
+| `list_messages` | — | `folder` default INBOX, `limit` default 20, **cap 100**. Newest-first. |
+| `search_messages` | — | `from_`, `subject`, `since`/`before` (YYYY-MM-DD), `unread`. String criteria are IMAP-quoted by the server (imaplib does not quote them). Same result shape as `list_messages`. |
+| `read_message` | `uid` | + `folder`. Headers + text body (text/plain preferred, else HTML with tags stripped). `attachments` = filenames only; **attachment content is never fetched**. |
+| `send_message` | `to`, `subject`, `body` | `cc`/`bcc` optional, `html` flag. STARTTLS on 587. Returns `{sent, message_id, to, cc}`. |
+
+Every list/search result has: `uid`, `subject`, `from`, `date`, `snippet` (~300 chars), `flagged`, `unread`. **`uid` is the only stable handle** — always resolve it via a read before acting on a message.
+
+## Invariants that must hold
+
+These are the load-bearing constraints. Breaking any of them is a bug, not a style choice.
+
+1. **No secrets in the repo.** Credentials are runtime env vars only (`IMAP_USER`, `IMAP_PASSWORD`, `SMTP_USER`, `SMTP_PASSWORD`, …). The source must build and run without any credential baked in. Scan before pushing: `grep -rniE 'ghp_|xoxb-|password=|token|app-pw' .`
+2. **Polite IMAP.** Open connections lazily per call, reuse within the call, close after. No IDLE, no polling, no per-message fetch loops. One range FETCH per read call.
+3. **Read-only folders.** Reads use `select(folder, readonly=True)`. A read must never change `\Seen` or move mail.
+4. **No attachment binaries in phase 1.** `read_message` uses `BODY[STRUCTURE]` to find the text part and list attachment names; it must never fetch `BODY.PEEK[ALL]` or an attachment part.
+5. **Stdlib protocol.** `imaplib` + `smtplib` + `email`. Only add a third-party protocol library if stdlib parsing proves genuinely broken for a real server, and say so in the commit/report.
+
+## The build → image → deploy pipeline
+
+The whole point of this setup: **the NAS never builds the image.** It pulls from GitHub Container Registry (GHCR), which GitHub Actions builds on every push to `main`.
+
+```
+edit in ~/apps/mail-mcp
+   │  git commit + push origin main
+   ▼
+GitHub Actions (.github/workflows/build-and-publish.yml)
+   ├─ test job: runs both *_test.py (must pass)
+   └─ docker job (needs: test): builds + pushes to GHCR
+          ├─ ghcr.io/brand-it/mail-mcp:latest   (main only)
+          └─ ghcr.io/brand-it/mail-mcp:vX.Y.Z   (from a v* tag)
+   ▼
+NAS: docker compose pull mail-mcp + up -d --force-recreate + restart mcp-gateway
+```
+
+Key mechanics:
+- **`latest` only updates on `main`.** The workflow's metadata tag uses `enable={{is_default_branch}}`, so pushing a `v*` tag publishes a versioned image *without* clobbering `latest`.
+- **Tag a release** with `git tag vX.Y.Z && git push origin vX.Y.Z` to publish a versioned image.
+- **GHCR package visibility:** new packages default to **private**. Making it public needs the `packages` scope (or the GitHub UI: repo → Packages → mail-mcp → Settings → Visibility → Public). The NAS pulls fine with its own token either way.
+
+## Testing
+
+The test suite runs **without any IMAP/SMTP connection** — the network layer is mocked. This is deliberate: it makes the suite fast, deterministic, and safe to run anywhere (including CI). Two scripts, each exits non-zero on failure and prints `Results: N passed, M failed`:
+
+- `mail_helpers_test.py` — the parsers: LIST/STATUS lines, the FETCH stream/payload parser (literals, quoted strings, evil bodies), header decoding (RFC 2047), snippets, HTML stripping, BODY[STRUCTURE] parsing.
+- `server_test.py` — the five tools against `FakeIMAP` (records every command, returns canned byte streams) and `FakeSMTP`. **If you change how `server.py` issues IMAP commands, update the fake's canned responses and command assertions in the same change** — they encode the current command contract (readonly select, one SEARCH, one range FETCH, structure-then-part for reads).
+
+Run locally: `pip install -r requirements.txt` then run each script. CI runs the same loop in the `test` job; it is a hard gate on the `docker` job, so a broken test blocks the image build.
+
+## Known quirks (iCloud-specific)
+
+- **App-specific password required.** The normal iCloud account password is rejected for IMAP/SMTP. Use an app-specific password for both `IMAP_PASSWORD` and `SMTP_PASSWORD`.
+- **Folder names are quoted and Apple-specific.** `LIST` returns `"Sent Messages"`, `"Junk"`, etc. — the parser handles quoted names with escaped quotes; callers pass folder names through as-is.
+- **Rate limiting.** Apple throttles IMAP aggressively. Symptoms: `ConnectionResetError` or `* BYE` on bursts. The per-call, batched design exists to stay under the limit; don't reintroduce polling or per-message fetches.
+- **`BODY[TEXT]` on multipart** fetches the first text/* part — used only for the 500-byte snippet in list/search. `read_message` uses the structure instead, so a multipart with HTML-then-plain still prefers the plain part.
+- **imaplib does not quote SEARCH criteria strings.** `server._q()` quotes them; if you add new criteria, quote strings the same way.
+
+## How to verify a change
+
+1. **Unit level:** run the affected `*_test.py` (or the whole loop). Green is required.
+2. **No-creds path:** `python3 server.py` with no env vars must log a clear `IMAP connect-check failed` and exit 1.
+3. **Image level:** push to `main`, watch the Actions run (`gh run watch`). Both `test` and `docker` must be green; confirm the image landed in GHCR.
+4. **Deploy level:** on the NAS, `docker compose pull mail-mcp && docker compose up -d --force-recreate mail-mcp && docker compose restart mcp-gateway`. Confirm the container is healthy and the log shows `IMAP connect-check OK`.
+5. **End-to-end:** through the live MCP tools, `list_folders` → `list_messages` → `read_message` on a known message → `send_message` to yourself. Confirm the read-back matches and the send lands.
+
+## File layout
+
+```
+mail-mcp/
+├── AGENT.md                 # this file
+├── README.md                # public user docs (usage, config, build/deploy)
+├── Dockerfile
+├── requirements.txt
+├── .gitignore
+├── .github/workflows/build-and-publish.yml   # CI: test + build/push to GHCR
+├── server.py                # MCP tools + IMAP/SMTP client (entry point)
+├── mail_helpers.py          # IMAP response / message parsing
+├── mail_helpers_test.py     # parsing tests (no network)
+└── server_test.py           # tool tests (mocked IMAP/SMTP)
+```

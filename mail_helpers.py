@@ -1,0 +1,343 @@
+"""Helpers for parsing IMAP responses and mail messages.
+
+Pure functions over bytes/strings — no network. Everything here is unit
+tested in mail_helpers_test.py.
+"""
+import html as _html
+import re
+from email import message_from_bytes
+from email.header import decode_header, make_header
+
+# ── IMAP LIST / STATUS parsing ─────────────────────────────────────────────────
+
+def parse_list_line(line: bytes | str) -> dict:
+    """Parse an IMAP LIST response line.
+
+    e.g. b'() "/" "INBOX"' or b'\\HasNoChildren "/" "Sent Messages"'
+    -> {"name": "INBOX", "flags": [], "delimiter": "/"}
+    """
+    if isinstance(line, bytes):
+        line = line.decode("ascii", "replace")
+    line = line.strip()
+    m = re.match(r'^\((?P<flags>[^)]*)\)\s+(?P<delim>\S+)\s*(?P<name>.*)$', line)
+    if not m:
+        raise ValueError(f"Unparseable LIST line: {line!r}")
+    name = m.group("name").strip()
+    if len(name) >= 2 and name.startswith('"') and name.endswith('"'):
+        name = name[1:-1].replace('\\"', '"').replace("\\\\", "\\")
+    return {
+        "name": name,
+        "flags": m.group("flags").split(),
+        "delimiter": m.group("delim").strip('"'),
+    }
+
+
+def parse_status_unseen(line: bytes | str) -> int | None:
+    """b'(UNSEEN 5)' -> 5; None when the server reports no UNSEEN count."""
+    if isinstance(line, bytes):
+        line = line.decode("ascii", "replace")
+    m = re.search(r"UNSEEN\s+(\d+)", line, re.IGNORECASE)
+    return int(m.group(1)) if m else None
+
+
+# ── IMAP UID FETCH parsing ─────────────────────────────────────────────────────
+
+def parse_fetch_stream(stream: bytes) -> list[dict]:
+    """Split a raw FETCH response stream into per-message records.
+
+    The stream is a concatenation of `* <n> FETCH (...)` lines (as returned
+    by imaplib, where literals are split across lines). Returns
+    [{"message_no": int, "payload": bytes}, ...] where payload is the content
+    between the record's outer parens. Literals ({N} followed by N bytes) and
+    quoted strings are consumed, not treated as structure.
+    """
+    records = []
+    pos = 0
+    n = len(stream)
+    while pos < n:
+        i = stream.find(b"* ", pos)
+        if i < 0:
+            break
+        m = re.match(rb"\* (\d+) FETCH \(", stream[i:])
+        if not m:
+            pos = i + 2
+            continue
+        start = i + m.end()
+        depth = 1
+        p = start
+        while p < n and depth > 0:
+            c = stream[p:p + 1]
+            if c == b"{":
+                lm = re.match(rb"\{(\d+)\}\r?\n", stream[p:])
+                if lm:
+                    p += lm.end() + int(lm.group(1))
+                    continue
+            if c == b'"':
+                q = p + 1
+                while q < n:
+                    if stream[q:q + 1] == b"\\":
+                        q += 2
+                        continue
+                    if stream[q:q + 1] == b'"':
+                        break
+                    q += 1
+                p = q + 1
+                continue
+            if c == b"(":
+                depth += 1
+            elif c == b")":
+                depth -= 1
+            p += 1
+        records.append({"message_no": int(m.group(1)), "payload": stream[start:p - 1]})
+        pos = p
+    return records
+
+
+def parse_fetch_payload(payload: bytes) -> dict:
+    """Parse one FETCH payload (the content between the record's outer parens).
+
+    Returns {"uid": int|None, "flags": [str], "items": {item_name: bytes}}.
+    Handles UID, FLAGS, literal body items (BODY[HEADER], BODY[TEXT]<0:500>,
+    BODY[n], ...) and quoted-string items (BODY[STRUCTURE]).
+    """
+    uid = None
+    flags: list[str] = []
+    items: dict[str, bytes] = {}
+    i = 0
+    n = len(payload)
+    label: bytes | None = None
+    while i < n:
+        c = payload[i:i + 1]
+        if c in (b" ", b"\t", b"\r", b"\n"):
+            i += 1
+            continue
+        if c == b"{":
+            lm = re.match(rb"\{(\d+)\}\r?\n", payload[i:])
+            if lm:
+                lit_len = int(lm.group(1))
+                start = i + lm.end()
+                key = label.decode("ascii", "replace") if label else ""
+                if key:
+                    items[key] = payload[start:start + lit_len]
+                i = start + lit_len
+                label = None
+                continue
+            i += 1
+            continue
+        if c == b'"':
+            q = i + 1
+            while q < n:
+                if payload[q:q + 1] == b"\\":
+                    q += 2
+                    continue
+                if payload[q:q + 1] == b'"':
+                    break
+                q += 1
+            key = label.decode("ascii", "replace") if label else ""
+            if key:
+                items[key] = payload[i + 1:q]  # keep escapes; unescape at use
+            label = None
+            i = q + 1
+            continue
+        if c == b"(":
+            depth = 1
+            j = i + 1
+            while j < n and depth > 0:
+                if payload[j:j + 1] == b"(":
+                    depth += 1
+                elif payload[j:j + 1] == b")":
+                    depth -= 1
+                j += 1
+            content = payload[i + 1:j - 1]
+            key = label.decode("ascii", "replace") if label else ""
+            if key == "FLAGS":
+                flags = content.decode("ascii", "replace").split()
+            elif key:
+                items[key] = content
+            label = None
+            i = j
+            continue
+        # atom
+        j = i
+        while j < n and payload[j:j + 1] not in (b" ", b"\t", b"(", b")", b"{", b'"'):
+            j += 1
+        if j == i:
+            i += 1  # stray character (e.g. a top-level ')'); never loop
+            continue
+        atom = payload[i:j]
+        if label is None:
+            label = atom
+        else:
+            key = label.decode("ascii", "replace")
+            if key == "UID":
+                uid = int(atom)
+            else:
+                items[key] = atom
+            label = None
+        i = j
+    return {"uid": uid, "flags": flags, "items": items}
+
+
+# ── Message headers ────────────────────────────────────────────────────────────
+
+HEADER_FIELDS = ("From", "To", "Cc", "Subject", "Date", "Message-Id")
+
+
+def parse_headers(header_bytes: bytes) -> dict:
+    """Parse raw header bytes into a dict of the common fields (decoded)."""
+    if not header_bytes:
+        return {}
+    msg = message_from_bytes(header_bytes)
+    out = {}
+    for field in HEADER_FIELDS:
+        value = msg.get(field)
+        if value:
+            out[field] = _decode_header(value)
+    return out
+
+
+def _decode_header(value: str) -> str:
+    """Decode RFC 2047 encoded-words (=?UTF-8?B?...?=) when present."""
+    try:
+        return str(make_header(decode_header(value)))
+    except Exception:
+        return value
+
+
+# ── Snippets / body text ───────────────────────────────────────────────────────
+
+def make_snippet(text: str, max_len: int = 300) -> str:
+    """Collapse whitespace and truncate to ~max_len characters."""
+    text = re.sub(r"\s+", " ", text or "").strip()
+    if len(text) <= max_len:
+        return text
+    return text[:max_len].rstrip() + "…"
+
+
+def decode_body(raw: bytes, charset: str | None = None) -> str:
+    """Decode a body part's bytes, trying the given charset then common ones."""
+    for cs in (charset, "utf-8", "latin-1"):
+        if not cs:
+            continue
+        try:
+            return raw.decode(cs)
+        except (UnicodeDecodeError, LookupError):
+            continue
+    return raw.decode("utf-8", "replace")
+
+
+def strip_html(html_text: str) -> str:
+    """Crude HTML to text: drop script/style blocks, tags; unescape entities."""
+    text = re.sub(r"(?is)<(script|style)\b.*?</\1>", " ", html_text or "")
+    text = re.sub(r"(?is)<br\s*/?>", "\n", text)
+    text = re.sub(r"(?s)</p>", "\n", text)
+    text = re.sub(r"(?s)<[^>]+>", " ", text)
+    return _html.unescape(text)
+
+
+# ── BODY[STRUCTURE] parsing ────────────────────────────────────────────────────
+
+def parse_structure(structure_bytes: bytes) -> list[str]:
+    """Parse a BODY[STRUCTURE] value into the top-level part specs.
+
+    The server wraps the structure in a quoted string:
+        "(HEADER (...)) (TEXT (PLAIN (CHARSET US-ASCII))) (APPLICATION (PDF (NAME \"x.pdf\")))"
+    Returns the top-level element strings, e.g.
+        ["HEADER (...)", "TEXT (PLAIN ...)", "APPLICATION (PDF (NAME \"x.pdf\"))"]
+    parts[0] is the HEADER pseudo-part; the rest are the MIME parts, whose
+    part numbers match BODY.PEEK[n] (see text_part_index).
+    """
+    s = structure_bytes.decode("utf-8", "replace").strip()
+    if len(s) >= 2 and s.startswith('"') and s.endswith('"'):
+        s = s[1:-1]
+    # Unescape either way: the fetch-payload parser hands us the content
+    # between the outer quotes (still escaped); direct callers may pass
+    # the quoted form.
+    s = s.replace('\\"', '"').replace("\\\\", "\\")
+    parts = []
+    i = 0
+    n = len(s)
+    while i < n:
+        if s[i] == "(":
+            depth = 1
+            j = i + 1
+            while j < n and depth > 0:
+                if s[j] == "(":
+                    depth += 1
+                elif s[j] == ")":
+                    depth -= 1
+                j += 1
+            parts.append(s[i:j])
+            i = j
+        else:
+            i += 1
+    return parts
+
+
+def _part_offset(parts: list[str]) -> int:
+    """0 when parts[0] is the HEADER pseudo-part, else 1."""
+    return 0 if parts and parts[0].startswith("(HEADER") else 1
+
+
+def text_part_index(structure_bytes: bytes) -> int | None:
+    """1-based part number of the preferred text part, or None.
+
+    Prefers text/plain, else the first text/* part. The number matches the
+    spec for BODY.PEEK[n].
+    """
+    parts = parse_structure(structure_bytes)
+    if not parts:
+        return None
+    offset = _part_offset(parts)
+    first_text = None
+    for idx, part in enumerate(parts):
+        if part.startswith("(HEADER"):
+            continue
+        if part.startswith("(TEXT"):
+            if "(PLAIN" in part.upper():
+                return idx + offset
+            if first_text is None:
+                first_text = idx + offset
+    return first_text
+
+
+def text_part_subtype(structure_bytes: bytes, part_no: int) -> str:
+    """'plain' | 'html' | 'text' for the given part number."""
+    parts = parse_structure(structure_bytes)
+    if not parts:
+        return "text"
+    offset = _part_offset(parts)
+    for idx, part in enumerate(parts):
+        if idx + offset == part_no:
+            u = part.upper()
+            if "(HTML" in u:
+                return "html"
+            if "(PLAIN" in u:
+                return "plain"
+            return "text"
+    return "text"
+
+
+def text_part_charset(structure_bytes: bytes, part_no: int) -> str | None:
+    """CHARSET of the given part, or None."""
+    parts = parse_structure(structure_bytes)
+    if not parts:
+        return None
+    offset = _part_offset(parts)
+    for idx, part in enumerate(parts):
+        if idx + offset == part_no:
+            m = re.search(r"CHARSET\s+([A-Za-z0-9._-]+)", part, re.IGNORECASE)
+            return m.group(1) if m else None
+    return None
+
+
+def attachment_names(structure_bytes: bytes) -> list[str]:
+    """Attachment filenames from a BODY[STRUCTURE] value (content not fetched)."""
+    names = []
+    for part in parse_structure(structure_bytes):
+        if part.startswith("(HEADER"):
+            continue
+        m = re.search(r'NAME\s+"([^"]*)"', part) or re.search(r"NAME\s+([A-Za-z0-9._-]+)", part)
+        if m:
+            names.append(m.group(1))
+    return names

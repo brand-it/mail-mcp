@@ -1,0 +1,217 @@
+"""Unit tests for mail_helpers.py.
+
+No network — IMAP responses are hand-built byte streams.
+
+Usage:
+    python mail_helpers_test.py
+"""
+import sys
+sys.path.insert(0, ".")
+
+from mail_helpers import (
+    parse_list_line,
+    parse_status_unseen,
+    parse_fetch_stream,
+    parse_fetch_payload,
+    parse_headers,
+    make_snippet,
+    decode_body,
+    strip_html,
+    parse_structure,
+    text_part_index,
+    text_part_subtype,
+    text_part_charset,
+    attachment_names,
+)
+
+
+def build_fetch_stream(entries):
+    """Build a realistic `* N FETCH (...)` stream.
+
+    entries: list of (message_no, uid, flags, header_bytes, text_bytes)
+    """
+    out = b""
+    for msg_no, uid, flags, hdr, txt in entries:
+        flags_str = " ".join(flags)
+        out += f"* {msg_no} FETCH (UID {uid} FLAGS ({flags_str}) BODY[HEADER] {{{len(hdr)}}}\r\n".encode()
+        out += hdr + f" BODY[TEXT]<0:500> {{{len(txt)}}}\r\n".encode()
+        out += txt + b")\r\n"
+    return out
+
+
+def run_tests():
+    passed = 0
+    failed = 0
+
+    def assert_eq(label, actual, expected):
+        nonlocal passed, failed
+        if actual == expected:
+            print(f"  ✓ {label}")
+            passed += 1
+        else:
+            print(f"  ✗ {label}: got {actual!r}, expected {expected!r}")
+            failed += 1
+
+    # ── parse_list_line ──
+    print("parse_list_line:")
+    d = parse_list_line(b'() "/" "INBOX"')
+    assert_eq("INBOX name", d["name"], "INBOX")
+    assert_eq("INBOX flags", d["flags"], [])
+    assert_eq("delimiter", d["delimiter"], "/")
+
+    d = parse_list_line(b'(\\HasNoChildren) "/" "Sent Messages"')
+    assert_eq("quoted name with space", d["name"], "Sent Messages")
+    assert_eq("flags parsed", d["flags"], ["\\HasNoChildren"])
+
+    d = parse_list_line(b'(\\Noselect) "/" "Archive"')
+    assert_eq("Noselect flag", d["flags"], ["\\Noselect"])
+
+    d = parse_list_line(b'() "/" "Old\\"Folder"')
+    assert_eq("escaped quote in name", d["name"], 'Old"Folder')
+
+    # ── parse_status_unseen ──
+    print("\nparse_status_unseen:")
+    assert_eq("unseen 5", parse_status_unseen(b"(UNSEEN 5)"), 5)
+    assert_eq("unseen 0", parse_status_unseen(b"(UNSEEN 0)"), 0)
+    assert_eq("no unseen", parse_status_unseen(b"(MESSAGES 100)"), None)
+
+    # ── parse_fetch_stream + parse_fetch_payload ──
+    print("\nparse_fetch_stream / parse_fetch_payload:")
+    hdr1 = b"From: a@example.com\r\nSubject: Hello\r\nDate: Mon, 1 Jun 2026 10:00:00 +0000\r\n"
+    hdr2 = b"From: b@example.com\r\nSubject: World\r\n"
+    txt1 = b"Hello there\nThis is the body."
+    txt2 = b"Second body"
+    stream = build_fetch_stream([
+        (3, 105, ["\\Seen"], hdr1, txt1),
+        (4, 106, [], hdr2, txt2),
+    ])
+    records = parse_fetch_stream(stream)
+    assert_eq("two records", len(records), 2)
+    assert_eq("message numbers", [r["message_no"] for r in records], [3, 4])
+
+    p1 = parse_fetch_payload(records[0]["payload"])
+    assert_eq("uid 1", p1["uid"], 105)
+    assert_eq("flags 1", p1["flags"], ["\\Seen"])
+    assert_eq("header 1", p1["items"]["BODY[HEADER]"], hdr1)
+    assert_eq("text 1", p1["items"]["BODY[TEXT]<0:500>"], txt1)
+
+    p2 = parse_fetch_payload(records[1]["payload"])
+    assert_eq("uid 2", p2["uid"], 106)
+    assert_eq("flags 2 (empty)", p2["flags"], [])
+    assert_eq("text 2", p2["items"]["BODY[TEXT]<0:500>"], txt2)
+
+    # A body containing a fake FETCH record must not confuse the parser.
+    evil = b"* 99 FETCH (UID 777 FLAGS () BODY[HEADER] {5}\r\nfake)\r\n"
+    stream2 = build_fetch_stream([(1, 10, [], b"Subject: x\r\n", evil)])
+    records2 = parse_fetch_stream(stream2)
+    assert_eq("evil literal: one record", len(records2), 1)
+    p = parse_fetch_payload(records2[0]["payload"])
+    assert_eq("evil literal: uid", p["uid"], 10)
+    assert_eq("evil literal: body intact", p["items"]["BODY[TEXT]<0:500>"], evil)
+
+    # A literal spanning the 500-byte cap boundary and containing CRLF.
+    big = b"x\r\n" * 250  # 750 bytes
+    stream3 = build_fetch_stream([(1, 1, [], b"Subject: y\r\n", big)])
+    p3 = parse_fetch_payload(parse_fetch_stream(stream3)[0]["payload"])
+    assert_eq("big literal length", len(p3["items"]["BODY[TEXT]<0:500>"]), 750)
+    assert_eq("big literal content", p3["items"]["BODY[TEXT]<0:500>"], big)
+
+    # ── parse_headers ──
+    print("\nparse_headers:")
+    h = parse_headers(
+        b"From: Alice <alice@example.com>\r\n"
+        b"To: bob@example.com\r\n"
+        b"Cc: carol@example.com\r\n"
+        b"Subject: =?UTF-8?B?TWVldGluZyBub3RlcyDigJQgUTM?=\r\n"
+        b"Date: Mon, 1 Jun 2026 10:00:00 +0000\r\n"
+        b"Message-Id: <abc123@example.com>\r\n"
+    )
+    assert_eq("from", h["From"], "Alice <alice@example.com>")
+    assert_eq("to", h["To"], "bob@example.com")
+    assert_eq("cc", h["Cc"], "carol@example.com")
+    assert_eq("encoded subject decoded", h["Subject"], "Meeting notes — Q3")
+    assert_eq("date", h["Date"], "Mon, 1 Jun 2026 10:00:00 +0000")
+    assert_eq("message-id", h["Message-Id"], "<abc123@example.com>")
+    assert_eq("empty headers", parse_headers(b""), {})
+
+    # ── make_snippet ──
+    print("\nmake_snippet:")
+    assert_eq("short", make_snippet("Hi there"), "Hi there")
+    assert_eq("whitespace collapsed", make_snippet("a\n\n  b\t\nc"), "a b c")
+    long = "a" * 400
+    s = make_snippet(long)
+    assert_eq("truncated length", len(s), 301)  # 300 + ellipsis
+    assert_eq("ends with ellipsis", s.endswith("…"), True)
+    assert_eq("empty", make_snippet(""), "")
+
+    # ── decode_body ──
+    print("\ndecode_body:")
+    assert_eq("utf-8", decode_body("héllo".encode()), "héllo")
+    assert_eq("latin-1 fallback", decode_body(b"caf\xe9"), "café")
+    assert_eq("charset param", decode_body("héllo".encode("latin-1"), "latin-1"), "héllo")
+    assert_eq("unknown charset falls through", decode_body(b"\xff\xfe", "no-such-charset"), "\u00ff\u00fe")
+
+    # ── strip_html ──
+    print("\nstrip_html:")
+    out = strip_html("<html><head><style>p{color:red}</style></head><body>"
+                     "<script>evil()</script><p>Hello <b>world</b></p><br/>Line two</body></html>")
+    assert_eq("script dropped", "evil" in out, False)
+    assert_eq("style dropped", "color:red" in out, False)
+    assert_eq("tags stripped", "<" in out, False)
+    assert_eq("text kept", "Hello" in out and "world" in out and "Line two" in out, True)
+    assert_eq("br becomes newline", strip_html("a<br/>b"), "a\nb")
+    assert_eq("entities", strip_html("&amp; &lt;"), "& <")
+    assert_eq("empty", strip_html(""), "")
+
+    # ── parse_structure ──
+    print("\nparse_structure:")
+    struct = b'"(HEADER (CONTENT-TYPE (TEXT (PLAIN (CHARSET US-ASCII))))) ' \
+             b'(TEXT (PLAIN (CHARSET US-ASCII))) ' \
+             b'(APPLICATION (PDF (NAME \\"report.pdf\\")))"'
+    parts = parse_structure(struct)
+    assert_eq("three parts", len(parts), 3)
+    assert_eq("part 0 is HEADER", parts[0].startswith("(HEADER"), True)
+    assert_eq("part 1 is TEXT", parts[1].startswith("(TEXT"), True)
+    assert_eq("part 2 is APPLICATION", parts[2].startswith("(APPLICATION"), True)
+    assert_eq("escaped name unescaped", 'NAME "report.pdf"' in parts[2], True)
+
+    # No HEADER pseudo-part (defensive).
+    parts2 = parse_structure(b'"(TEXT (PLAIN))"')
+    assert_eq("no HEADER part", len(parts2), 1)
+
+    # ── text_part_index / subtype / charset ──
+    print("\ntext_part_index / text_part_subtype / text_part_charset:")
+    s_plain = b'"(HEADER (...)) (TEXT (PLAIN (CHARSET UTF-8))) (APPLICATION (PDF (NAME "a.pdf")))"'
+    assert_eq("plain only -> part 1", text_part_index(s_plain), 1)
+    assert_eq("plain subtype", text_part_subtype(s_plain, 1), "plain")
+    assert_eq("plain charset", text_part_charset(s_plain, 1), "UTF-8")
+
+    s_mixed = b'"(HEADER (...)) (TEXT (HTML (CHARSET US-ASCII))) (TEXT (PLAIN (CHARSET ISO-8859-1)))"'
+    assert_eq("mixed -> prefer plain (part 2)", text_part_index(s_mixed), 2)
+    assert_eq("html subtype", text_part_subtype(s_mixed, 1), "html")
+    assert_eq("plain charset 2", text_part_charset(s_mixed, 2), "ISO-8859-1")
+
+    s_html = b'"(HEADER (...)) (TEXT (HTML)) (APPLICATION (PDF))"'
+    assert_eq("html only -> part 1", text_part_index(s_html), 1)
+
+    s_no_text = b'"(HEADER (...)) (APPLICATION (PDF (NAME "x.pdf"))) (IMAGE (PNG))"'
+    assert_eq("no text part -> None", text_part_index(s_no_text), None)
+
+    # ── attachment_names ──
+    print("\nattachment_names:")
+    assert_eq("one attachment", attachment_names(s_plain), ["a.pdf"])
+    assert_eq("two attachments",
+              attachment_names(b'"(HEADER (...)) (TEXT (PLAIN)) (APPLICATION (PDF (NAME "a.pdf"))) (APPLICATION (OCTET-STREAM (NAME b.bin)))"'),
+              ["a.pdf", "b.bin"])
+    assert_eq("no attachments", attachment_names(s_mixed), [])
+    assert_eq("empty structure", attachment_names(b""), [])
+
+    print(f"\nResults: {passed} passed, {failed} failed")
+    return failed == 0
+
+
+if __name__ == "__main__":
+    if run_tests():
+        sys.exit(0)
+    else:
+        sys.exit(1)

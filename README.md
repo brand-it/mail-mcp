@@ -1,0 +1,130 @@
+# mail-mcp
+
+An MCP (Model Context Protocol) server that reads and sends mail over IMAP/SMTP. Built for iCloud, but works with any IMAP/SMTP server. Exposes tools for listing folders, listing and searching messages, reading a message, and sending mail.
+
+Serves the **streamable-HTTP** MCP transport (default port `13082`).
+
+## Tools
+
+| Tool | Description |
+|---|---|
+| `list_folders` | List mail folders (INBOX, Sent Messages, Drafts, Junk, user folders) with unseen counts. |
+| `list_messages` | Most recent N messages in a folder (default INBOX, N default 20, cap 100): uid, subject, from, date, snippet, flagged/unread. |
+| `search_messages` | IMAP SEARCH within a folder: optional sender, subject, since/before dates, unread. Same result shape as `list_messages`. |
+| `read_message` | One message by uid: full headers (from, to, cc, subject, date, message-id) + text body (text/plain preferred; HTML with tags stripped otherwise). Lists attachment filenames without fetching their content. |
+| `send_message` | Send via SMTP STARTTLS (port 587): to, subject, body (text or html), optional cc/bcc. Returns the Message-ID. |
+
+## Quick start (Docker)
+
+```bash
+docker run -d \
+  --name mail-mcp \
+  -e IMAP_USER=you@icloud.com \
+  -e IMAP_PASSWORD=xxxx-xxxx-xxxx-xxxx \
+  -p 13082:13082 \
+  ghcr.io/brand-it/mail-mcp:latest
+```
+
+The server logs `IMAP connect-check OK` on a successful login and exits with status 1 otherwise (that is the container healthcheck).
+
+## Configuration
+
+All settings are environment variables:
+
+| Variable | Required | Default | Description |
+|---|---|---|---|
+| `IMAP_USER` | yes | — | IMAP username (your iCloud email). |
+| `IMAP_PASSWORD` | yes | — | IMAP password — for iCloud, an **app-specific password**. |
+| `IMAP_HOST` | no | `imap.mail.me.com` | IMAP server host. |
+| `IMAP_PORT` | no | `993` | IMAP port (SSL). |
+| `SMTP_HOST` | no | `smtp.mail.me.com` | SMTP server host. |
+| `SMTP_PORT` | no | `587` | SMTP port (STARTTLS). |
+| `SMTP_USER` | no | `IMAP_USER` | SMTP username. |
+| `SMTP_PASSWORD` | no | `IMAP_PASSWORD` | SMTP password. |
+| `MCP_HOST` | no | `0.0.0.0` | MCP server bind address. |
+| `MCP_PORT` | no | `13082` | MCP server port. |
+
+### App-specific password (iCloud)
+
+iCloud does not accept your normal account password for IMAP/SMTP. Create one at
+<https://appleid.apple.com> → **Sign-in and Security → App-Specific Passwords**, and use it for `IMAP_PASSWORD` (and `SMTP_PASSWORD`, which defaults to the IMAP one).
+
+## iCloud specifics
+
+- IMAP: `imap.mail.me.com:993` (SSL). SMTP: `smtp.mail.me.com:587` (STARTTLS).
+- Apple folder names: `INBOX`, `Sent Messages`, `Drafts`, `Junk` — all tools take a `folder` argument, so callers can pass any folder name the account has.
+- Politeness: Apple rate-limits IMAP. Connections are opened lazily per tool call, folders are opened read-only, reads are batched into one range FETCH per call, and nothing polls. No IDLE/push in this phase.
+
+## Connecting an MCP client
+
+The server speaks streamable-HTTP. Point your client at the base URL:
+
+```
+http://<host>:13082/
+```
+
+For example, an MCP client config entry:
+
+```json
+{
+  "mcpServers": {
+    "mail": {
+      "url": "http://localhost:13082/"
+    }
+  }
+}
+```
+
+## Build & deploy
+
+### From the prebuilt image (recommended)
+
+Pushing to `main` builds and publishes the image to GitHub Container Registry. Pull it:
+
+```bash
+docker pull ghcr.io/brand-it/mail-mcp:latest
+```
+
+`latest` tracks the newest `main` build. Tagged releases are also published (e.g. `ghcr.io/brand-it/mail-mcp:v1.0.0`).
+
+### Build locally
+
+```bash
+docker build -t mail-mcp .
+```
+
+## Testing
+
+The test suite runs without any IMAP/SMTP connection (the network layer is mocked):
+
+```bash
+python3 mail_helpers_test.py   # IMAP response / message parsing
+python3 server_test.py         # the five tools, mocked IMAP/SMTP
+```
+
+Each script prints `Results: N passed, M failed` and exits non-zero on failure.
+
+## Architecture
+
+| Module | Purpose |
+|---|---|
+| `server.py` | MCP tools (list_folders, list_messages, search_messages, read_message, send_message) + IMAP/SMTP client + startup connect-check. |
+| `mail_helpers.py` | IMAP LIST/STATUS/FETCH response parsing, header decoding, snippet building, HTML stripping, BODY[STRUCTURE] parsing. |
+
+### How reads work
+
+`list_messages` / `search_messages` issue one `UID SEARCH`, take the newest N UIDs, and fetch them in a **single range FETCH** (`UID FLAGS BODY.PEEK[HEADER] BODY.PEEK[TEXT]<0:500>`) — headers plus the first 500 bytes of the first text part, from which the snippet is built. `read_message` fetches `BODY[STRUCTURE]` first (the MIME map, no content), picks the text part (text/plain preferred), fetches only that part, and lists attachment filenames from the structure — attachment binaries are never downloaded.
+
+## File structure
+
+```
+mail-mcp/
+├── Dockerfile               # Container build
+├── README.md                # This file
+├── AGENT.md                 # Maintainer notes (dev, testing, deploy, quirks)
+├── requirements.txt         # Python dependencies
+├── server.py                # MCP tools (main entry point)
+├── mail_helpers.py          # IMAP response / message parsing
+├── mail_helpers_test.py     # Parsing tests (no network)
+└── server_test.py           # Tool tests (mocked IMAP/SMTP)
+```

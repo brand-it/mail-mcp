@@ -1,0 +1,360 @@
+"""Unit tests for server.py — the five MCP tools with IMAP/SMTP fully mocked.
+
+No network: FakeIMAP stands in for imaplib.IMAP4_SSL and FakeSMTP for
+smtplib.SMTP; canned responses are hand-built byte streams.
+
+Usage:
+    python server_test.py
+"""
+import re
+import sys
+from contextlib import contextmanager
+sys.path.insert(0, ".")
+
+import server
+
+
+# ── Canned IMAP data ───────────────────────────────────────────────────────────
+
+LIST_LINES = [
+    b'() "/" "INBOX"',
+    b'(\\HasNoChildren) "/" "Sent Messages"',
+    b'(\\HasNoChildren) "/" "Drafts"',
+    b'(\\HasNoChildren) "/" "Junk"',
+]
+
+
+def build_fetch_stream(entries):
+    """entries: list of (message_no, uid, flags, header_bytes, text_bytes)."""
+    out = b""
+    for msg_no, uid, flags, hdr, txt in entries:
+        flags_str = " ".join(flags)
+        out += f"* {msg_no} FETCH (UID {uid} FLAGS ({flags_str}) BODY[HEADER] {{{len(hdr)}}}\r\n".encode()
+        out += hdr + f" BODY[TEXT]<0:500> {{{len(txt)}}}\r\n".encode()
+        out += txt + b")\r\n"
+    return out
+
+
+HDR = {
+    105: b"From: alice@example.com\r\nSubject: Hello\r\nDate: Mon, 01 Jun 2026 10:00:00 +0000\r\nMessage-Id: <m105@example.com>\r\n",
+    106: b"From: bob@example.com\r\nSubject: World\r\nDate: Tue, 02 Jun 2026 11:00:00 +0000\r\n",
+    107: b"From: carol@example.com\r\nSubject: =?UTF-8?B?Q29uZmVyZW5jZSBpbnZpdGU?=\r\nDate: Wed, 03 Jun 2026 09:00:00 +0000\r\n",
+}
+
+LIST_STREAM = build_fetch_stream([
+    (1, 105, ["\\Seen"], HDR[105], b"Old body one."),
+    (2, 106, ["\\Flagged"], HDR[106], b"Body two " * 40),  # long -> snippet truncated
+    (3, 107, [], HDR[107], b"Body three"),
+])
+
+# Structure: multipart/mixed — part 1 text/plain, part 2 text/html, part 3 pdf.
+STRUCT_WIRE = (
+    b'"(HEADER (CONTENT-TYPE (MULTIPART (MIXED)))) '
+    b'(TEXT (PLAIN (CHARSET US-ASCII))) '
+    b'(TEXT (HTML (CHARSET US-ASCII))) '
+    b'(APPLICATION (PDF (NAME \\"report.pdf\\")))"'
+)
+STRUCT_STREAM = (
+    f"* 1 FETCH (UID 105 FLAGS () BODY[HEADER] {{{len(HDR[105])}}}\r\n".encode()
+    + HDR[105]
+    + b" BODY[STRUCTURE] " + STRUCT_WIRE + b"\r\n)\r\n"
+)
+PLAIN_BODY = b"Hello, plain body.\r\n"
+PART_STREAM = (
+    f"* 1 FETCH (UID 105 BODY[1] {{{len(PLAIN_BODY)}}}\r\n".encode()
+    + PLAIN_BODY + b")\r\n"
+)
+# Structure with only an HTML text part.
+STRUCT_HTML_WIRE = (
+    b'"(HEADER (CONTENT-TYPE (MULTIPART (MIXED)))) '
+    b'(TEXT (HTML (CHARSET US-ASCII))) '
+    b'(APPLICATION (PDF (NAME \\"x.pdf\\")))"'
+)
+STRUCT_HTML_STREAM = (
+    f"* 1 FETCH (UID 105 FLAGS () BODY[HEADER] {{{len(HDR[105])}}}\r\n".encode()
+    + HDR[105]
+    + b" BODY[STRUCTURE] " + STRUCT_HTML_WIRE + b"\r\n)\r\n"
+)
+HTML_BODY = b"<html><body><p>Hi <b>there</b></p></body></html>"
+PART_HTML_STREAM = (
+    f"* 1 FETCH (UID 105 BODY[1] {{{len(HTML_BODY)}}}\r\n".encode()
+    + HTML_BODY + b")\r\n"
+)
+
+
+class FakeIMAP:
+    """Stands in for imaplib.IMAP4_SSL; records every command it gets."""
+
+    def __init__(self, uids=(), list_lines=LIST_LINES, unseen=None,
+                 structure=STRUCT_STREAM, part=PART_STREAM, list_stream=LIST_STREAM):
+        self.uids = list(uids)
+        self.list_lines = list(list_lines)
+        self.unseen = unseen or {}
+        self.structure = structure
+        self.part = part
+        self.list_stream = list_stream
+        self.commands = []
+
+    def select(self, folder, readonly=False):
+        self.commands.append(("select", folder, readonly))
+        return ("OK", [b"1"])
+
+    def list(self):
+        self.commands.append(("list",))
+        return ("OK", self.list_lines)
+
+    def status(self, name, items):
+        self.commands.append(("status", name, items))
+        return ("OK", [f"(UNSEEN {self.unseen.get(name, 0)})".encode()])
+
+    def uid(self, cmd, *args):
+        self.commands.append(("uid", cmd) + args)
+        cmd = cmd.upper()
+        if cmd == "SEARCH":
+            return ("OK", [b" ".join(str(u).encode() for u in self.uids)])
+        if cmd == "FETCH":
+            spec = args[1]
+            if "STRUCTURE" in spec:
+                return ("OK", [self.structure])
+            if re.match(r"BODY\.PEEK\[\d+\]", spec):
+                return ("OK", [self.part])
+            return ("OK", [self.list_stream])
+        raise AssertionError(f"unexpected uid command: {cmd} {args}")
+
+    def logout(self):
+        self.commands.append(("logout",))
+
+
+class FakeSMTP:
+    def __init__(self, host, port):
+        self.host, self.port = host, port
+        self.tls = False
+        self.logged_in = None
+        self.sent = None
+        self.quit_called = False
+        FakeSMTP.last = self
+
+    def starttls(self):
+        self.tls = True
+
+    def login(self, user, password):
+        self.logged_in = (user, password)
+
+    def send_message(self, msg, from_addr=None, to_addrs=None):
+        self.sent = (msg, from_addr, to_addrs)
+
+    def quit(self):
+        self.quit_called = True
+
+
+# ── Test harness ───────────────────────────────────────────────────────────────
+
+def run_tests():
+    passed = 0
+    failed = 0
+
+    def assert_eq(label, actual, expected):
+        nonlocal passed, failed
+        if actual == expected:
+            print(f"  ✓ {label}")
+            passed += 1
+        else:
+            print(f"  ✗ {label}: got {actual!r}, expected {expected!r}")
+            failed += 1
+
+    def assert_true(label, cond):
+        assert_eq(label, bool(cond), True)
+
+    @contextmanager
+    def with_fake(fake):
+        """Point server.get_client at fake for the duration of the call."""
+        orig = server.get_client
+        server.get_client = lambda: fake
+        try:
+            yield fake
+        finally:
+            server.get_client = orig
+
+    # ── list_folders ──
+    print("list_folders:")
+    fake = FakeIMAP(unseen={"INBOX": 3, "Drafts": 1})
+    with with_fake(fake) as f:
+        folders = server.list_folders()
+    assert_eq("four folders", [x["name"] for x in folders],
+              ["INBOX", "Sent Messages", "Drafts", "Junk"])
+    assert_eq("INBOX unread", folders[0]["unread"], 3)
+    assert_eq("Sent Messages unread (none reported)", folders[1]["unread"], 0)
+    assert_eq("Drafts unread", folders[2]["unread"], 1)
+    assert_true("status called per folder",
+                sum(1 for c in f.commands if c[0] == "status") == 4)
+
+    # ── list_messages ──
+    print("\nlist_messages:")
+    fake = FakeIMAP(uids=[105, 106, 107])
+    with with_fake(fake) as f:
+        msgs = server.list_messages()
+    assert_eq("three messages", len(msgs), 3)
+    assert_eq("newest first", [m["uid"] for m in msgs], [107, 106, 105])
+    assert_eq("subject decoded", msgs[0]["subject"], "Conference invite")
+    assert_eq("from", msgs[0]["from"], "carol@example.com")
+    assert_eq("date", msgs[0]["date"], "Wed, 03 Jun 2026 09:00:00 +0000")
+    assert_eq("unread (no \\Seen)", msgs[0]["unread"], True)
+    assert_eq("seen", msgs[2]["unread"], False)
+    assert_eq("flagged", msgs[1]["flagged"], True)
+    assert_eq("not flagged", msgs[0]["flagged"], False)
+    assert_eq("snippet short", msgs[0]["snippet"], "Body three")
+    assert_eq("snippet truncated", len(msgs[1]["snippet"]), 301)
+    # Command contract: readonly select, one SEARCH ALL, one range FETCH.
+    assert_eq("select readonly", f.commands[0], ("select", "INBOX", True))
+    assert_eq("search ALL", f.commands[1], ("uid", "SEARCH", None, "ALL"))
+    fetch_cmd = f.commands[2]
+    assert_eq("fetch range", fetch_cmd[2], "105:107")
+    assert_eq("fetch spec", fetch_cmd[3],
+              "(UID FLAGS BODY.PEEK[HEADER] BODY.PEEK[TEXT]<0:500>)")
+
+    # limit cap: 150 uids, limit=500 -> range 51:150
+    fake = FakeIMAP(uids=list(range(1, 151)))
+    with with_fake(fake) as f:
+        server.list_messages(limit=500)
+    assert_eq("limit capped at 100", f.commands[2][2], "51:150")
+
+    # empty folder -> no fetch at all
+    fake = FakeIMAP(uids=[])
+    with with_fake(fake) as f:
+        msgs = server.list_messages()
+    assert_eq("empty folder", msgs, [])
+    assert_true("no FETCH issued", not any(c[0] == "uid" and c[1] == "FETCH" for c in f.commands))
+
+    # ── search_messages ──
+    print("\nsearch_messages:")
+    fake = FakeIMAP(uids=[105, 106])
+    with with_fake(fake) as f:
+        server.search_messages(from_="alice@example.com", subject="invoice",
+                               since="2026-06-01", before="2026-07-01",
+                               unread=True, limit=5)
+        results = server.search_messages(limit=5)
+    assert_eq("criteria order + quoting", f.commands[1],
+              ("uid", "SEARCH", None, "FROM", '"alice@example.com"',
+               "SUBJECT", '"invoice"', "SINCE", "2026-06-01",
+               "BEFORE", "2026-07-01", "UNSEEN"))
+    assert_eq("results newest first", [m["uid"] for m in results], [106, 105])
+
+    fake = FakeIMAP(uids=[105])
+    with with_fake(fake) as f:
+        server.search_messages()
+    assert_eq("no criteria -> ALL", f.commands[1], ("uid", "SEARCH", None, "ALL"))
+
+    # ── read_message ──
+    print("\nread_message:")
+    fake = FakeIMAP()
+    with with_fake(fake) as f:
+        msg = server.read_message(105)
+    assert_eq("uid", msg["uid"], 105)
+    assert_eq("subject", msg["subject"], "Hello")
+    assert_eq("from", msg["from"], "alice@example.com")
+    assert_eq("message_id", msg["message_id"], "<m105@example.com>")
+    assert_eq("body (plain preferred)", msg["body"], "Hello, plain body.\r\n")
+    assert_eq("is_html", msg["is_html"], False)
+    assert_eq("attachment names", msg["attachments"], ["report.pdf"])
+    # Fetched the structure, then only the text part — never the pdf.
+    specs = [c[3] for c in f.commands if c[0] == "uid" and c[1] == "FETCH"]
+    assert_eq("fetch specs", specs,
+              ["(UID FLAGS BODY.PEEK[HEADER] BODY.PEEK[STRUCTURE])", "BODY.PEEK[1]"])
+
+    # HTML-only message: tags stripped, is_html True.
+    fake = FakeIMAP(structure=STRUCT_HTML_STREAM, part=PART_HTML_STREAM)
+    with with_fake(fake):
+        msg = server.read_message(105)
+    assert_true("html body has no tags", "<" not in msg["body"])
+    assert_true("html text kept", "Hi" in msg["body"] and "there" in msg["body"])
+    assert_true("paragraph break kept", "\n" in msg["body"])
+    assert_eq("html is_html", msg["is_html"], True)
+    assert_eq("html attachment", msg["attachments"], ["x.pdf"])
+
+    # Not found: server returns no FETCH records.
+    fake = FakeIMAP(structure=b"", part=b"")
+    with with_fake(fake):
+        try:
+            server.read_message(999)
+            assert_eq("not found raises", "no error", "RuntimeError")
+        except RuntimeError as e:
+            assert_eq("not found raises", "RuntimeError", "RuntimeError")
+            assert_true("error names the uid", "999" in str(e))
+
+    # ── send_message ──
+    print("\nsend_message:")
+    orig_smtp = server.smtplib.SMTP
+    orig_user, orig_pass = server.SMTP_USER, server.SMTP_PASSWORD
+    server.smtplib.SMTP = FakeSMTP
+    server.SMTP_USER = "me@icloud.com"
+    server.SMTP_PASSWORD = "app-pw"
+    try:
+        with with_fake(FakeIMAP()):
+            out = server.send_message(to=["a@example.com"], subject="Hi",
+                                      body="Hello", cc=["c@example.com"],
+                                      bcc=["b@example.com"])
+        fake_smtp = FakeSMTP.last
+        assert_eq("tls started", fake_smtp.tls, True)
+        assert_eq("logged in", fake_smtp.logged_in, ("me@icloud.com", "app-pw"))
+        assert_eq("recipients incl cc+bcc", fake_smtp.sent[2],
+                  ["a@example.com", "c@example.com", "b@example.com"])
+        sent_msg = fake_smtp.sent[0]
+        assert_eq("To header", sent_msg["To"], "a@example.com")
+        assert_eq("Cc header", sent_msg["Cc"], "c@example.com")
+        assert_true("no Bcc header", "Bcc" not in sent_msg)
+        assert_true("message-id set", sent_msg["Message-ID"])
+        assert_true("message-id domain", "@icloud.com>" in sent_msg["Message-ID"])
+        assert_eq("result sent", out["sent"], True)
+        assert_eq("result message_id", out["message_id"], sent_msg["Message-ID"])
+        assert_eq("result to", out["to"], ["a@example.com"])
+        assert_eq("quit called", fake_smtp.quit_called, True)
+
+        with with_fake(FakeIMAP()):
+            try:
+                server.send_message(to=[], subject="x", body="y")
+                assert_eq("empty to raises", "no error", "ValueError")
+            except ValueError:
+                assert_eq("empty to raises", "ValueError", "ValueError")
+    finally:
+        server.smtplib.SMTP = orig_smtp
+        server.SMTP_USER, server.SMTP_PASSWORD = orig_user, orig_pass
+
+    # ── connect_check ──
+    print("\nconnect_check:")
+    orig_user, orig_pass = server.IMAP_USER, server.IMAP_PASSWORD
+    try:
+        server.IMAP_USER, server.IMAP_PASSWORD = "", ""
+        try:
+            server.connect_check()
+            assert_eq("missing creds raises", "no error", "RuntimeError")
+        except RuntimeError as e:
+            assert_eq("missing creds raises", "RuntimeError", "RuntimeError")
+            assert_true("error is clear", "IMAP_USER" in str(e))
+
+        fake = FakeIMAP()
+        server.IMAP_USER, server.IMAP_PASSWORD = "me@icloud.com", "app-pw"
+        orig_gc = server.get_client
+        server.get_client = lambda: fake
+        try:
+            server.connect_check()
+            assert_eq("login verified, logged out", fake.commands[-1], ("logout",))
+        finally:
+            server.get_client = orig_gc
+    finally:
+        server.IMAP_USER, server.IMAP_PASSWORD = orig_user, orig_pass
+
+    # ── tool registration ──
+    print("\ntool registration:")
+    tools = sorted(t.name for t in server.mcp._tool_manager.list_tools())
+    assert_eq("five tools", tools,
+              ["list_folders", "list_messages", "read_message", "search_messages", "send_message"])
+
+    print(f"\nResults: {passed} passed, {failed} failed")
+    return failed == 0
+
+
+if __name__ == "__main__":
+    if run_tests():
+        sys.exit(0)
+    else:
+        sys.exit(1)
