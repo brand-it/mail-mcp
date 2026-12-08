@@ -303,8 +303,8 @@ def run_tests():
     assert_true("nested text kept", "Hi" in msg["body"])
     assert_eq("nested attachments", msg["attachments"], ["img.png", "report.pdf"])
 
-    # Not found: server returns no FETCH records.
-    fake = FakeIMAP(structure=[], part=[])
+    # Not found: imaplib returns [None] when a FETCH matches no messages.
+    fake = FakeIMAP(structure=[None], part=[None])
     with with_fake(fake):
         try:
             server.read_message(999)

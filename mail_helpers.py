@@ -100,6 +100,8 @@ def rebuild_fetch_stream(data) -> bytes:
     """
     out = []
     for item in data:
+        if item is None:
+            continue  # imaplib returns [None] when a FETCH matches nothing
         if isinstance(item, tuple):
             line, literal = item
             out.append(line + b"\r\n" + literal)
