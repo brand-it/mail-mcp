@@ -7,6 +7,7 @@ arrive as (line, literal_bytes) tuples, `* N FETCH` framing is stripped).
 Usage:
     python server_test.py
 """
+import os
 import re
 import sys
 from contextlib import contextmanager
@@ -189,7 +190,7 @@ def run_tests():
     def with_fake(fake):
         """Point server.get_client at fake for the duration of the call."""
         orig = server.get_client
-        server.get_client = lambda: fake
+        server.get_client = lambda *a, **k: fake
         try:
             yield fake
         finally:
@@ -366,7 +367,7 @@ def run_tests():
         fake = FakeIMAP()
         server.IMAP_USER, server.IMAP_PASSWORD = "me@icloud.com", "app-pw"
         orig_gc = server.get_client
-        server.get_client = lambda: fake
+        server.get_client = lambda *a, **k: fake
         try:
             server.connect_check()
             assert_eq("login verified, logged out", fake.commands[-1], ("logout",))
@@ -375,11 +376,159 @@ def run_tests():
     finally:
         server.IMAP_USER, server.IMAP_PASSWORD = orig_user, orig_pass
 
+    # ── mail config & token auth ──
+    print("\nmail config & token auth:")
+    import json as _json
+    from unittest import mock
+
+    # load_mail_config: no env -> empty; inline JSON; file path.
+    saved_env = {k: os.environ.pop(k, None) for k in ("MAIL_CONFIG_FILE", "MAIL_CONFIG")}
+    try:
+        accounts, tokens = server.load_mail_config()
+        assert_eq("no config -> empty", (accounts, tokens), ({}, {}))
+    finally:
+        for k, v in saved_env.items():
+            if v is not None:
+                os.environ[k] = v
+    cfg = {"accounts": {"work": {"imap_user": "w@icloud.com"}},
+           "tokens": {"tok-a": ["work"], "tok-b": ["work", "personal"]}}
+    with mock.patch.dict("os.environ", {"MAIL_CONFIG": _json.dumps(cfg)}):
+        accounts, tokens = server.load_mail_config()
+        assert_eq("inline accounts", accounts, {"work": {"imap_user": "w@icloud.com"}})
+        assert_eq("inline tokens", tokens, {"tok-a": frozenset({"work"}),
+                                            "tok-b": frozenset({"work", "personal"})})
+    import tempfile
+    with tempfile.NamedTemporaryFile("w", suffix=".json", delete=False) as tf:
+        _json.dump(cfg, tf)
+        tf_path = tf.name
+    try:
+        with mock.patch.dict("os.environ", {"MAIL_CONFIG_FILE": tf_path, "MAIL_CONFIG": ""}):
+            accounts, _ = server.load_mail_config()
+            assert_eq("file accounts", accounts, {"work": {"imap_user": "w@icloud.com"}})
+    finally:
+        os.unlink(tf_path)
+
+    # _account_creds: default = env vars; config override merges; unknown errors.
+    orig_accounts = server.ACCOUNTS
+    server.ACCOUNTS = {"work": {"imap_user": "w@icloud.com", "imap_password": "wpw"}}
+    try:
+        c = server._account_creds("default")
+        assert_eq("default creds from env", (c["imap_user"], c["imap_password"]),
+                  (server.IMAP_USER, server.IMAP_PASSWORD))
+        c = server._account_creds("work")
+        assert_eq("work user overridden", c["imap_user"], "w@icloud.com")
+        assert_eq("work smtp falls back to env", c["smtp_user"], server.SMTP_USER)
+        try:
+            server._account_creds("nope")
+            assert_eq("unknown account raises", "no error", "ValueError")
+        except ValueError as e:
+            assert_eq("unknown account raises", "ValueError", "ValueError")
+            assert_true("error names the account", "nope" in str(e))
+    finally:
+        server.ACCOUNTS = orig_accounts
+
+    # _resolve_account: no token = open; token gates; unknown token = nothing.
+    def set_auth(value):
+        server.authorized_accounts.set(value)
+
+    try:
+        set_auth(None)
+        assert_eq("no token: default open", server._resolve_account(None), "default")
+        assert_eq("no token: any account open", server._resolve_account("work"), "work")
+        set_auth(frozenset({"work"}))
+        assert_eq("token: authorized account ok", server._resolve_account("work"), "work")
+        try:
+            server._resolve_account("default")
+            assert_eq("token: unauthorized raises", "no error", "PermissionError")
+        except PermissionError as e:
+            assert_eq("token: unauthorized raises", "PermissionError", "PermissionError")
+            assert_true("error names the account", "default" in str(e))
+        try:
+            server._resolve_account(None)  # no account param -> default -> denied
+            assert_eq("token: missing account denied", "no error", "PermissionError")
+        except PermissionError:
+            assert_eq("token: missing account denied", "PermissionError", "PermissionError")
+        set_auth(frozenset())  # unknown token: authorized for nothing
+        try:
+            server._resolve_account("work")
+            assert_eq("unknown token: nothing authorized", "no error", "PermissionError")
+        except PermissionError:
+            assert_eq("unknown token: nothing authorized", "PermissionError", "PermissionError")
+    finally:
+        set_auth(None)
+
+    # TokenAuthMiddleware: maps the Bearer token onto the ContextVar.
+    import asyncio
+
+    async def probe(scope_headers):
+        seen = []
+        async def inner(scope, receive, send):
+            seen.append(server.authorized_accounts.get())
+        app = server.TokenAuthMiddleware(inner)
+        scope = {"type": "http", "headers": scope_headers}
+        await app(scope, None, None)
+        return seen[0]
+
+    orig_tokens = server.TOKENS
+    server.TOKENS = {"tok-a": frozenset({"work"})}
+    try:
+        set_auth(None)
+        got = asyncio.run(probe([(b"authorization", b"Bearer tok-a")]))
+        assert_eq("known token -> authorized set", got, frozenset({"work"}))
+        got = asyncio.run(probe([(b"authorization", b"bearer TOK-A")]))
+        assert_true("case-insensitive scheme, exact token", got == frozenset())
+        got = asyncio.run(probe([(b"authorization", b"Bearer nope")]))
+        assert_eq("unknown token -> empty set", got, frozenset())
+        got = asyncio.run(probe([]))
+        assert_eq("no Authorization -> open (None)", got, None)
+        got = asyncio.run(probe([(b"authorization", b"Basic abc")]))
+        assert_eq("non-Bearer scheme -> open (None)", got, None)
+    finally:
+        server.TOKENS = orig_tokens
+        set_auth(None)
+
+    # Tools honor the gate before touching IMAP.
+    with with_fake(FakeIMAP(uids=[105])) as f:
+        set_auth(frozenset({"work"}))
+        try:
+            server.list_messages()
+            assert_eq("gated tool raises", "no error", "PermissionError")
+        except PermissionError:
+            assert_eq("gated tool raises", "PermissionError", "PermissionError")
+        assert_true("no IMAP command issued", f.commands == [])
+        set_auth(None)
+        msgs = server.list_messages(account="default")
+        assert_eq("open access works with account param", len(msgs), 1)
+        set_auth(frozenset({"default"}))
+        msgs = server.read_message(105, account="default")
+        assert_eq("authorized account passes through", msgs["uid"], 105)
+        set_auth(None)
+
+    # send_message uses the account's SMTP creds.
+    orig_smtp2 = server.smtplib.SMTP
+    orig_accounts2 = server.ACCOUNTS
+    server.smtplib.SMTP = FakeSMTP
+    server.ACCOUNTS = {"work": {"smtp_user": "w@icloud.com", "smtp_password": "wpw"}}
+    try:
+        server.send_message(to=["a@example.com"], subject="Hi", body="x", account="work")
+        fake_smtp = FakeSMTP.last
+        assert_eq("smtp login with account creds", fake_smtp.logged_in, ("w@icloud.com", "wpw"))
+        assert_eq("From header from account", fake_smtp.sent[0]["From"], "w@icloud.com")
+    finally:
+        server.smtplib.SMTP = orig_smtp2
+        server.ACCOUNTS = orig_accounts
+
     # ── tool registration ──
     print("\ntool registration:")
     tools = sorted(t.name for t in server.mcp._tool_manager.list_tools())
     assert_eq("five tools", tools,
               ["list_folders", "list_messages", "read_message", "search_messages", "send_message"])
+    for t in server.mcp._tool_manager.list_tools():
+        acc = t.parameters.get("properties", {}).get("account", {})
+        assert_true(f"{t.name} has optional account param",
+                    {"type": "string"} in acc.get("anyOf", [])
+                    and acc.get("default") is None
+                    and "account" not in t.parameters.get("required", []))
 
     print(f"\nResults: {passed} passed, {failed} failed")
     return failed == 0

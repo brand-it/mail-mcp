@@ -12,16 +12,20 @@ An MCP *client* (an LLM harness, an MCP gateway, LibreChat, etc.) connects to th
 
 ```
 MCP client (gateway / LLM)
-   │  streamable-HTTP, POST /mcp
+   │  streamable-HTTP, POST /mcp, Authorization: Bearer <token> (optional)
    ▼
-server.py  ── FastMCP("icloud-mail") ── @mcp.tool() functions
-   │  imaplib.IMAP4_SSL (IMAP_HOST, IMAP_USER, IMAP_PASSWORD)
-   │  smtplib.SMTP + STARTTLS (SMTP_HOST, SMTP_USER, SMTP_PASSWORD)
+TokenAuthMiddleware (ASGI)  ──  Bearer token → authorized account ids (ContextVar)
+   ▼
+server.py  ── FastMCP("icloud-mail") ── @mcp.tool() functions (each: _resolve_account)
+   │  imaplib.IMAP4_SSL (per-account creds: env vars, or MAIL_CONFIG accounts map)
+   │  smtplib.SMTP + STARTTLS
    ▼
 Mail servers (iCloud)  ──  a named folder (default INBOX)
 ```
 
-- On startup `server.py` verifies the IMAP login (`connect_check`) and **exits 1** if it fails. This is what makes the container's healthcheck meaningful — bad credentials = unhealthy container, not a silent running process.
+- On startup `server.py` verifies the `default` account's IMAP login (`connect_check`) and **exits 1** if it fails. This is what makes the container's healthcheck meaningful — bad credentials = unhealthy container, not a silent running process.
+- **Token auth is per-session.** The `TokenAuthMiddleware` maps the request's Bearer token to its authorized account ids and stores that in a `ContextVar`. The mcp SDK processes tool calls in the session's own long-lived task (messages are enqueued through memory streams, not handled in the HTTP request task), so the value the session task inherits is the one set by the **initialize** request that opened the session — that token authorizes the whole session, isolated per session. No token = open access (today's behavior); an unknown token = authorized for nothing.
+- Each tool takes an optional `account` argument (default `default`). `_resolve_account` denies it with `PermissionError` when the session's token doesn't cover it. Account credentials come from `MAIL_CONFIG_FILE` / `MAIL_CONFIG` (JSON: `accounts` map + `tokens` map); missing fields fall back to the env-var values, so the env-var account stays available as `default`.
 - Each tool call opens a fresh `get_client()` (a new `IMAP4_SSL` connection) and closes it when the call ends. There is no connection pool and no IDLE — Apple rate-limits IMAP, so the server never polls.
 - Folders are opened read-only (`select(folder, readonly=True)` → EXAMINE) so reads never set `\Seen`.
 - Reads are batched: one `UID SEARCH` + one range `UID FETCH` per tool call, not one request per message.
@@ -36,6 +40,8 @@ Mail servers (iCloud)  ──  a named folder (default INBOX)
 | `read_message` | `uid` | + `folder`. Headers + text body (text/plain preferred, else HTML with tags stripped). `attachments` = filenames only; **attachment content is never fetched**. |
 | `send_message` | `to`, `subject`, `body` | `cc`/`bcc` optional, `html` flag. STARTTLS on 587. Returns `{sent, message_id, to, cc}`. |
 
+All tools also take `account` (optional, default `default`) — the mail account to use; gated by the session's Bearer token when one was presented (see Data flow).
+
 Every list/search result has: `uid`, `subject`, `from`, `date`, `snippet` (~300 chars), `flagged`, `unread`. **`uid` is the only stable handle** — always resolve it via a read before acting on a message.
 
 ## Invariants that must hold
@@ -47,6 +53,7 @@ These are the load-bearing constraints. Breaking any of them is a bug, not a sty
 3. **Read-only folders.** Reads use `select(folder, readonly=True)`. A read must never change `\Seen` or move mail.
 4. **No attachment binaries in phase 1.** `read_message` uses `BODY[STRUCTURE]` to find the text part and list attachment names; it must never fetch `BODY.PEEK[ALL]` or an attachment part.
 5. **Stdlib protocol.** `imaplib` + `smtplib` + `email`. Only add a third-party protocol library if stdlib parsing proves genuinely broken for a real server, and say so in the commit/report.
+6. **Token auth is additive, never blocking.** No `MAIL_CONFIG*` set = no tokens = open access to the env-var account, exactly today's behavior. A Bearer token may only *restrict* (to its authorized accounts), never grant beyond the config. An unknown token must be treated as authorized for nothing, not as open.
 
 ## The build → image → deploy pipeline
 

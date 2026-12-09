@@ -6,6 +6,8 @@ Serves the **streamable-HTTP** MCP transport (default port `13082`).
 
 ## Tools
 
+All tools take an optional `account` argument (see [Multi-account & token access](#multi-account--token-access)) — by default every call uses the env-var `default` account.
+
 | Tool | Description |
 |---|---|
 | `list_folders` | List mail folders (INBOX, Sent Messages, Drafts, Junk, user folders) with unseen counts. |
@@ -43,11 +45,39 @@ All settings are environment variables:
 | `SMTP_PASSWORD` | no | `IMAP_PASSWORD` | SMTP password. |
 | `MCP_HOST` | no | `0.0.0.0` | MCP server bind address. |
 | `MCP_PORT` | no | `13082` | MCP server port. |
+| `MAIL_CONFIG_FILE` | no | — | Path to the multi-account/tokens JSON config (see below). |
+| `MAIL_CONFIG` | no | — | The same config as inline JSON, when `MAIL_CONFIG_FILE` is unset. |
 
 ### App-specific password (iCloud)
 
 iCloud does not accept your normal account password for IMAP/SMTP. Create one at
 <https://appleid.apple.com> → **Sign-in and Security → App-Specific Passwords**, and use it for `IMAP_PASSWORD` (and `SMTP_PASSWORD`, which defaults to the IMAP one).
+
+## Multi-account & token access
+
+By default the server serves one mail account (the env-var credentials) to every client. To authorize different clients for different accounts, set a JSON config via `MAIL_CONFIG_FILE` (path) or `MAIL_CONFIG` (inline JSON):
+
+```json
+{
+  "accounts": {
+    "work":     { "imap_user": "work@icloud.com",  "imap_password": "xxxx", "smtp_user": "work@icloud.com",  "smtp_password": "xxxx" },
+    "personal": { "imap_user": "personal@icloud.com", "imap_password": "yyyy" }
+  },
+  "tokens": {
+    "tok-work":     ["work"],
+    "tok-personal": ["personal", "work"]
+  }
+}
+```
+
+- **`accounts`** — account id → credentials. Any field may be omitted; it falls back to the matching env-var value, so `{"imap_user", "imap_password"}` is a complete entry. The env-var account is always available as `default` (an `accounts` entry named `default` overrides it).
+- **`tokens`** — Bearer token → list of account ids the client may use.
+
+Clients send the token as `Authorization: Bearer <token>` on the MCP requests. The token is read when the client opens its session (the `initialize` request) and authorizes that whole session: every tool call in it must name an account from the token's list (via the `account` argument; the default is `default`), otherwise the tool returns an error like `token not authorized for account 'default' (authorized: ['work'])`. An unknown token is authorized for nothing.
+
+**Backward compatibility:** with no config set, there are no tokens and every client gets open access to the env-var account — exactly today's behavior. A client that connects without a token keeps open access even when a config is set.
+
+`connect_check` (the startup healthcheck) verifies the `default` account's IMAP login, as before.
 
 ## iCloud specifics
 

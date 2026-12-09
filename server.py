@@ -1,11 +1,14 @@
 import os
+import json
 import logging
 import imaplib
 import smtplib
+import contextvars
 from contextlib import contextmanager
 from email.message import EmailMessage
 from email.utils import make_msgid
 from mcp.server.fastmcp import FastMCP
+from starlette.datastructures import Headers
 from mcp.server.transport_security import TransportSecuritySettings
 from mail_helpers import (
     parse_list_line,
@@ -44,6 +47,95 @@ MAX_LIMIT = 100
 # Socket timeout for IMAP/SMTP so a dead network can't hang a tool call.
 IO_TIMEOUT = 30
 
+# Multi-account config: MAIL_CONFIG_FILE (path) or MAIL_CONFIG (inline JSON).
+# {"accounts": {id: {imap_host, imap_user, ...}}, "tokens": {token: [account ids]}}.
+# No config = the single env-var account ("default"), open access, as before.
+
+def load_mail_config() -> tuple[dict, dict]:
+    """Load the multi-account config; ({}, {}) when none is set."""
+    raw = ""
+    if os.environ.get("MAIL_CONFIG_FILE"):
+        with open(os.environ["MAIL_CONFIG_FILE"]) as f:
+            raw = f.read()
+    elif os.environ.get("MAIL_CONFIG"):
+        raw = os.environ["MAIL_CONFIG"]
+    if not raw:
+        return {}, {}
+    cfg = json.loads(raw)
+    accounts = cfg.get("accounts") or {}
+    tokens = cfg.get("tokens") or {}
+    return accounts, {str(t): frozenset(v) for t, v in tokens.items()}
+
+
+ACCOUNTS, TOKENS = load_mail_config()
+
+# ── Accounts & token auth ──────────────────────────────────────────────────────
+
+# Accounts the session's Bearer token may use; None = no token (open access).
+# An unknown token gets an empty set: gated, but authorized for nothing.
+# The token is read from the request that opens the session (initialize):
+# streamable-HTTP processes tool calls in the session's own task, so the
+# value set there persists for the whole session and is isolated per session.
+authorized_accounts: contextvars.ContextVar[frozenset | None] = \
+    contextvars.ContextVar("mail_authorized_accounts", default=None)
+
+
+def _account_creds(account: str) -> dict:
+    """Credentials for an account id: env-var values, config overrides.
+
+    "default" is always the env-var account; any other id must be defined in
+    the config's `accounts` map. Missing fields fall back to the env-var
+    values, so {"imap_user", "imap_password"} is a complete override.
+    """
+    creds = {
+        "imap_host": IMAP_HOST, "imap_port": IMAP_PORT,
+        "imap_user": IMAP_USER, "imap_password": IMAP_PASSWORD,
+        "smtp_host": SMTP_HOST, "smtp_port": SMTP_PORT,
+        "smtp_user": SMTP_USER, "smtp_password": SMTP_PASSWORD,
+    }
+    if account in ACCOUNTS:
+        creds.update(ACCOUNTS[account])
+    elif account != "default":
+        raise ValueError(f"unknown account {account!r}")
+    return creds
+
+
+def _resolve_account(requested: str | None = None) -> str:
+    """Check `requested` (default "default") against the session's token.
+
+    No token = open access (today's behavior). With a token, the account
+    must be in its authorized set, else PermissionError.
+    """
+    account = requested or "default"
+    auth = authorized_accounts.get()
+    if auth is not None and account not in auth:
+        raise PermissionError(
+            f"token not authorized for account {account!r} "
+            f"(authorized: {sorted(auth) or 'none'})"
+        )
+    return account
+
+
+class TokenAuthMiddleware:
+    """ASGI middleware: map the request's Bearer token to its authorized
+    accounts (ContextVar) so the tools can gate on them. The value is set
+    on every request; in stateful streamable-HTTP the session task inherits
+    it from the initialize request, so the token presented at session start
+    authorizes the whole session. No Authorization header = open access;
+    an unknown token = authorized for nothing."""
+
+    def __init__(self, app):
+        self.app = app
+
+    async def __call__(self, scope, receive, send):
+        if scope.get("type") == "http":
+            headers = Headers(scope=scope)
+            auth = headers.get("authorization") or ""
+            if auth.lower().startswith("bearer "):
+                token = auth[7:].strip()
+                authorized_accounts.set(TOKENS.get(token, frozenset()))
+        await self.app(scope, receive, send)
+
 # ── FastMCP server ──────────────────────────────────────────────────────────────
 
 mcp = FastMCP("icloud-mail", transport_security=TransportSecuritySettings(enable_dns_rebinding_protection=False))
@@ -51,21 +143,22 @@ mcp = FastMCP("icloud-mail", transport_security=TransportSecuritySettings(enable
 # ── Helpers ─────────────────────────────────────────────────────────────────────
 
 
-def get_client() -> imaplib.IMAP4_SSL:
+def get_client(account: str = "default") -> imaplib.IMAP4_SSL:
     """Create and return an authenticated IMAP client (IMAP4_SSL).
 
     Opened lazily per tool call and closed when the call ends; Apple
     rate-limits IMAP, so nothing here polls or keeps connections open.
     """
-    client = imaplib.IMAP4_SSL(IMAP_HOST, IMAP_PORT, timeout=IO_TIMEOUT)
-    client.login(IMAP_USER, IMAP_PASSWORD)
+    c = _account_creds(account)
+    client = imaplib.IMAP4_SSL(c["imap_host"], c["imap_port"], timeout=IO_TIMEOUT)
+    client.login(c["imap_user"], c["imap_password"])
     return client
 
 
 @contextmanager
-def imap_session():
+def imap_session(account: str = "default"):
     """An authenticated IMAP connection, logged out when the call ends."""
-    client = get_client()
+    client = get_client(account)
     try:
         yield client
     finally:
@@ -76,14 +169,18 @@ def imap_session():
 
 
 def connect_check() -> None:
-    """Verify the IMAP login; raise on failure.
+    """Verify the "default" account's IMAP login; raise on failure.
 
     Called at startup so the container's healthcheck is meaningful:
     bad credentials = exit 1, not a silently running process.
     """
-    if not IMAP_USER or not IMAP_PASSWORD:
-        raise RuntimeError("IMAP_USER / IMAP_PASSWORD not set")
-    client = get_client()
+    c = _account_creds("default")
+    if not c["imap_user"] or not c["imap_password"]:
+        raise RuntimeError(
+            "IMAP_USER / IMAP_PASSWORD not set "
+            "(or a 'default' account in the mail config)"
+        )
+    client = get_client("default")
     try:
         client.logout()
     except Exception:
@@ -151,14 +248,19 @@ def _search_uids(client, criteria: list[str]) -> list[int]:
 
 
 @mcp.tool()
-def list_folders() -> list[dict]:
+def list_folders(account: str | None = None) -> list[dict]:
     """List mail folders (INBOX, Sent Messages, Drafts, Junk, and user folders).
+
+    Args:
+        account: Mail account id from the mail config (default: the env-var
+            "default" account).
 
     Returns:
         List of {"name", "unread"} dicts, in server order. `unread` is the
         unseen-message count, or None when the server does not report it.
     """
-    with imap_session() as client:
+    account = _resolve_account(account)
+    with imap_session(account) as client:
         status, data = client.list()
         if status != "OK":
             raise RuntimeError(f"LIST failed: {data}")
@@ -180,19 +282,26 @@ def list_folders() -> list[dict]:
 
 
 @mcp.tool()
-def list_messages(folder: str = DEFAULT_FOLDER, limit: int = DEFAULT_LIMIT) -> list[dict]:
+def list_messages(
+    folder: str = DEFAULT_FOLDER,
+    limit: int = DEFAULT_LIMIT,
+    account: str | None = None,
+) -> list[dict]:
     """List the most recent messages in a folder.
 
     Args:
         folder: Folder name (default INBOX; e.g. "Sent Messages", "Drafts", "Junk").
         limit: How many to return (default 20, max 100).
+        account: Mail account id from the mail config (default: the env-var
+            "default" account).
 
     Returns:
         Newest-first list of {"uid", "subject", "from", "date", "snippet",
         "flagged", "unread"} dicts.
     """
     limit = max(1, min(int(limit), MAX_LIMIT))
-    with imap_session() as client:
+    account = _resolve_account(account)
+    with imap_session(account) as client:
         _select(client, folder)
         uids = _search_uids(client, ["ALL"])[-limit:]
         result = _fetch_messages(client, uids)
@@ -209,6 +318,7 @@ def search_messages(
     before: str | None = None,
     unread: bool = False,
     limit: int = DEFAULT_LIMIT,
+    account: str | None = None,
 ) -> list[dict]:
     """Search messages in a folder.
 
@@ -220,12 +330,15 @@ def search_messages(
         before: Only messages strictly before this date (YYYY-MM-DD).
         unread: Only unread messages.
         limit: How many to return (default 20, max 100).
+        account: Mail account id from the mail config (default: the env-var
+            "default" account).
 
     Returns:
         Newest-first list of {"uid", "subject", "from", "date", "snippet",
         "flagged", "unread"} dicts.
     """
     limit = max(1, min(int(limit), MAX_LIMIT))
+    account = _resolve_account(account)
     criteria: list[str] = []
     if from_:
         criteria += ["FROM", _q(from_)]
@@ -239,7 +352,7 @@ def search_messages(
         criteria.append("UNSEEN")
     if not criteria:
         criteria = ["ALL"]
-    with imap_session() as client:
+    with imap_session(account) as client:
         _select(client, folder)
         uids = _search_uids(client, criteria)[-limit:]
         result = _fetch_messages(client, uids)
@@ -248,12 +361,14 @@ def search_messages(
 
 
 @mcp.tool()
-def read_message(uid: int, folder: str = DEFAULT_FOLDER) -> dict:
+def read_message(uid: int, folder: str = DEFAULT_FOLDER, account: str | None = None) -> dict:
     """Read one message by UID.
 
     Args:
         uid: The message UID (from list_messages / search_messages).
         folder: Folder the message is in (default INBOX).
+        account: Mail account id from the mail config (default: the env-var
+            "default" account).
 
     Returns:
         {"uid", "subject", "from", "to", "cc", "date", "message_id", "body",
@@ -261,7 +376,8 @@ def read_message(uid: int, folder: str = DEFAULT_FOLDER) -> dict:
         preferred; HTML with tags stripped otherwise). `attachments` lists
         attachment filenames; their content is not fetched.
     """
-    with imap_session() as client:
+    account = _resolve_account(account)
+    with imap_session(account) as client:
         _select(client, folder)
         status, data = client.uid(
             "FETCH", str(uid),
@@ -320,6 +436,7 @@ def send_message(
     cc: list[str] | None = None,
     bcc: list[str] | None = None,
     html: bool = False,
+    account: str | None = None,
 ) -> dict:
     """Send an email via SMTP (STARTTLS on port 587).
 
@@ -330,6 +447,8 @@ def send_message(
         cc: Optional CC addresses.
         bcc: Optional BCC addresses (delivered but not included in headers).
         html: Set True when body is HTML.
+        account: Mail account id from the mail config (default: the env-var
+            "default" account).
 
     Returns:
         {"sent": True, "message_id", "to", "cc"} — the Message-ID assigned
@@ -337,8 +456,10 @@ def send_message(
     """
     if not to:
         raise ValueError("to: at least one recipient is required")
+    account = _resolve_account(account)
+    c = _account_creds(account)
     msg = EmailMessage()
-    msg["From"] = SMTP_USER
+    msg["From"] = c["smtp_user"]
     msg["To"] = ", ".join(to)
     if cc:
         msg["Cc"] = ", ".join(cc)
@@ -347,14 +468,14 @@ def send_message(
         msg.set_content(body, subtype="html")
     else:
         msg.set_content(body)
-    domain = SMTP_USER.rsplit("@", 1)[-1] if "@" in SMTP_USER else "localhost"
+    domain = c["smtp_user"].rsplit("@", 1)[-1] if "@" in c["smtp_user"] else "localhost"
     msg["Message-ID"] = make_msgid(domain=domain)
 
-    client = smtplib.SMTP(SMTP_HOST, SMTP_PORT, timeout=IO_TIMEOUT)
+    client = smtplib.SMTP(c["smtp_host"], c["smtp_port"], timeout=IO_TIMEOUT)
     try:
         client.starttls()
-        client.login(SMTP_USER, SMTP_PASSWORD)
-        client.send_message(msg, from_addr=SMTP_USER, to_addrs=to + (cc or []) + (bcc or []))
+        client.login(c["smtp_user"], c["smtp_password"])
+        client.send_message(msg, from_addr=c["smtp_user"], to_addrs=to + (cc or []) + (bcc or []))
     finally:
         client.quit()
     message_id = msg.get("Message-ID", "")
@@ -375,4 +496,7 @@ if __name__ == "__main__":
         raise SystemExit(1) from e
     mcp.settings.host = os.environ.get("MCP_HOST", "0.0.0.0")
     mcp.settings.port = int(os.environ.get("MCP_PORT", "13082"))
-    mcp.run(transport="streamable-http")
+    import uvicorn
+    app = TokenAuthMiddleware(mcp.streamable_http_app())
+    uvicorn.run(app, host=mcp.settings.host, port=mcp.settings.port,
+                log_level=mcp.settings.log_level.lower())
