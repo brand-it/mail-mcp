@@ -112,6 +112,7 @@ Run locally: `pip install -r requirements.txt` then run each script. CI runs the
 - **Labels are mailboxes, not flags.** iCloud has no `X-GM-LABELS`; a label is a top-level mailbox holding a copy of the message (what iCloud's web UI does). Cross-folder identity is the Message-ID header (`UID SEARCH HEADER Message-ID "<...>"` — iCloud does not implement `SEARCH MESSAGEID`). UIDs are per-folder: a moved/copied message gets a fresh UID in the target.
 - **`MOVE` works although not advertised.** iCloud's CAPABILITY omits MOVE (RFC 6852), but `UID MOVE` is implemented and verified; the move tools use it (atomic, one round trip).
 - **Deletes lag.** `STORE \Deleted` + `EXPUNGE` works, but iCloud's push-service sync means a fresh connection sees the removal only after ~5–10 s. Don't verify a removal in the same connection the write ran in.
+- **Searches lag after a burst of writes.** iCloud's push-service sync means a mailbox's `UID SEARCH` can report 0 messages for ~5–10 s right after a burst of moves, even though `STATUS` reports the true count (observed 2026-12-09: `list_messages` returning `[]` for INBOX and Archive right after archiving 25 messages, while `list_folders` still reported the real unread count). `list_messages`, `search_messages` and the `delete_folder` guard settle `SETTLE_DELAY` (1.5 s) and re-issue the SEARCH once when it comes back empty for a folder whose `EXISTS` is non-zero; a still-empty result is returned as-is. At most one extra SEARCH + one STATUS per call — no polling.
 
 ## How to verify a change
 

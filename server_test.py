@@ -208,7 +208,8 @@ class FakeIMAP:
 
     def __init__(self, uids=(), list_lines=LIST_LINES, unseen=None,
                  combo=COMBO_DATA, part=PART_DATA, full_body=None,
-                 list_data=LIST_DATA, reject_colon_snippet=False):
+                 list_data=LIST_DATA, reject_colon_snippet=False,
+                 exists=None, transient_searches=0):
         self.uids = list(uids)
         self.list_lines = list(list_lines)
         self.unseen = unseen or {}
@@ -217,6 +218,8 @@ class FakeIMAP:
         self.full_body = full_body
         self.list_data = list_data
         self.reject_colon_snippet = reject_colon_snippet
+        self.exists = exists or {}
+        self.transient_searches_left = transient_searches
         self.commands = []
 
     def select(self, folder, readonly=False):
@@ -229,12 +232,19 @@ class FakeIMAP:
 
     def status(self, name, items):
         self.commands.append(("status", name, items))
-        return ("OK", [f"(UNSEEN {self.unseen.get(name, 0)})".encode()])
+        parts = []
+        if name in self.exists:
+            parts.append(f"EXISTS {self.exists[name]}")
+        parts.append(f"UNSEEN {self.unseen.get(name, 0)}")
+        return ("OK", [f"({ ' '.join(parts) })".encode()])
 
     def uid(self, cmd, *args):
         self.commands.append(("uid", cmd) + args)
         cmd = cmd.upper()
         if cmd == "SEARCH":
+            if self.transient_searches_left > 0:
+                self.transient_searches_left -= 1
+                return ("OK", [None])  # iCloud's transient empty result
             return ("OK", [b" ".join(str(u).encode() for u in self.uids)])
         if cmd == "FETCH":
             spec = args[1]
@@ -274,7 +284,7 @@ class FakeIMAPStore:
     cross-folder identity (iCloud has no SEARCH MESSAGEID).
     """
 
-    def __init__(self, folders=None):
+    def __init__(self, folders=None, transient_searches=0):
         if folders is None:
             folders = {
                 "INBOX": [
@@ -292,6 +302,7 @@ class FakeIMAPStore:
             }
         self.folders = folders
         self.selected = None
+        self.transient_searches_left = transient_searches
         self.commands = []
 
     # ── imaplib plumbing the server relies on ──
@@ -364,11 +375,19 @@ class FakeIMAPStore:
         del self.folders[name]
         return ("OK", [b"DELETE completed"])
 
+    def status(self, name, items):
+        self.commands.append(("status", name, items))
+        n = len(self.folders.get(name, []))
+        return ("OK", [f"(EXISTS {n} UNSEEN 0)".encode()])
+
     def uid(self, cmd, *args):
         self.commands.append(("uid", cmd) + args)
         cmd = cmd.upper()
         msgs = self.folders.get(self.selected, [])
         if cmd == "SEARCH":
+            if self.transient_searches_left > 0:
+                self.transient_searches_left -= 1
+                return ("OK", [None])  # iCloud's transient empty result
             criteria = args[1:]
             if "HEADER" in criteria:
                 i = criteria.index("HEADER")
@@ -528,6 +547,44 @@ def run_tests():
     assert_eq("empty folder", msgs, [])
     assert_true("no FETCH issued", not any(c[0] == "uid" and c[1] == "FETCH" for c in f.commands))
 
+    # iCloud's eventual consistency: right after a burst of moves, SEARCH
+    # can transiently report an empty mailbox even though STATUS says it
+    # still holds messages. Settle + one retry returns the real list.
+    sleeps = []
+    orig_sleep = server.time.sleep
+    server.time.sleep = lambda s: sleeps.append(s)
+    try:
+        fake = FakeIMAP(uids=[105, 106, 107], transient_searches=1,
+                        exists={"INBOX": 930})
+        with with_fake(fake) as f:
+            msgs = server.list_messages()
+        assert_eq("transient empty: retry returns the real list",
+                  [m["uid"] for m in msgs], [107, 106, 105])
+        searches = [c for c in f.commands if c[0] == "uid" and c[1] == "SEARCH"]
+        assert_eq("transient empty: two searches", len(searches), 2)
+        assert_true("transient empty: STATUS checked for EXISTS",
+                    any(c[0] == "status" and c[1] == "INBOX" for c in f.commands))
+        assert_eq("settled for SETTLE_DELAY", sleeps, [server.SETTLE_DELAY])
+
+        # A genuinely empty folder (EXISTS 0) is returned as-is: no retry.
+        fake = FakeIMAP(uids=[], exists={"INBOX": 0})
+        with with_fake(fake) as f:
+            msgs = server.list_messages()
+        assert_eq("genuinely empty: no messages", msgs, [])
+        searches = [c for c in f.commands if c[0] == "uid" and c[1] == "SEARCH"]
+        assert_eq("genuinely empty: one search, no retry", len(searches), 1)
+
+        # The retry is bounded: still empty after the settle -> empty
+        # result, exactly one retry (no polling loop).
+        fake = FakeIMAP(uids=[], transient_searches=5, exists={"INBOX": 930})
+        with with_fake(fake) as f:
+            msgs = server.list_messages()
+        assert_eq("still empty after settle: empty result", msgs, [])
+        searches = [c for c in f.commands if c[0] == "uid" and c[1] == "SEARCH"]
+        assert_eq("still empty: exactly one retry", len(searches), 2)
+    finally:
+        server.time.sleep = orig_sleep
+
     # iCloud syntax fallback: the server rejects the colon partial-fetch
     # and accepts the dot; the tool still works and both attempts are recorded.
     fake = FakeIMAP(uids=[105, 106, 107], reject_colon_snippet=True)
@@ -558,6 +615,24 @@ def run_tests():
     with with_fake(fake) as f:
         server.search_messages()
     assert_eq("no criteria -> ALL", f.commands[1], ("uid", "SEARCH", None, "ALL"))
+
+    # Transient empty on a non-empty folder: settle + retry returns the
+    # real matches.
+    sleeps = []
+    orig_sleep = server.time.sleep
+    server.time.sleep = lambda s: sleeps.append(s)
+    try:
+        fake = FakeIMAP(uids=[105, 106], transient_searches=1,
+                        exists={"INBOX": 930})
+        with with_fake(fake) as f:
+            results = server.search_messages(subject="invoice")
+        assert_eq("search retry returns the real list",
+                  [m["uid"] for m in results], [106, 105])
+        searches = [c for c in f.commands if c[0] == "uid" and c[1] == "SEARCH"]
+        assert_eq("search: two searches", len(searches), 2)
+        assert_eq("search: settled", sleeps, [server.SETTLE_DELAY])
+    finally:
+        server.time.sleep = orig_sleep
 
     # ── read_message ──
     print("\nread_message:")
@@ -1134,6 +1209,18 @@ def run_tests():
             assert_eq("missing folder raises", "no error", "RuntimeError")
         except RuntimeError:
             assert_eq("missing folder raises", "RuntimeError", "RuntimeError")
+
+    # The guard survives iCloud's transient empty SEARCH: a non-empty
+    # folder whose first SEARCH lies is not deleted.
+    fake = FakeIMAPStore(transient_searches=1)
+    with with_fake(fake):
+        try:
+            server.delete_folder("Taxes")
+            assert_eq("transient empty: non-empty folder survives", "no error", "RuntimeError")
+        except RuntimeError as e:
+            assert_eq("transient empty: non-empty folder survives", "RuntimeError", "RuntimeError")
+            assert_true("error says not empty", "not empty" in str(e))
+    assert_true("guard consumed the transient search", fake.transient_searches_left == 0)
 
     # ── tool registration ──
     print("\ntool registration:")

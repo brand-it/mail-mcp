@@ -1,6 +1,8 @@
 import os
 import json
 import logging
+import re
+import time
 import imaplib
 import smtplib
 import contextvars
@@ -50,6 +52,11 @@ IO_TIMEOUT = 30
 # How many bytes of the body read_message fetches to recover the MIME
 # structure of a multipart message (iCloud rejects BODY[STRUCTURE]).
 READ_BODY_CAP = 200000
+# iCloud's eventual consistency: right after a burst of moves, a mailbox's
+# SEARCH can report 0 messages for ~5–10 s even though STATUS says the
+# folder still holds messages. An empty result on a non-empty folder is
+# settled for this long and the SEARCH retried once (reads only).
+SETTLE_DELAY = 1.5
 
 # Multi-account config: MAIL_CONFIG_FILE (path) or MAIL_CONFIG (inline JSON).
 # {"accounts": {id: {imap_host, imap_user, ...}}, "tokens": {token: [account ids]}}.
@@ -268,6 +275,37 @@ def _search_uids(client, criteria: list[str]) -> list[int]:
         raise RuntimeError(f"SEARCH failed: {data}")
     return [int(u) for u in (data[0] or b"").split()]
 
+
+def _folder_exists(client, folder: str) -> int | None:
+    """The folder's EXISTS count via STATUS, or None when unreported."""
+    status, data = client.status(folder, "(EXISTS UNSEEN)")
+    if status != "OK" or not data:
+        return None
+    m = re.search(rb"EXISTS\s+(\d+)", data[0], re.IGNORECASE)
+    return int(m.group(1)) if m else None
+
+
+def _search_uids_settled(client, folder: str, criteria: list[str]) -> list[int]:
+    """UID SEARCH that survives iCloud's transient empty-mailbox state.
+
+    Right after a burst of moves, iCloud's sync lag can make a mailbox's
+    SEARCH report 0 messages for ~5–10 s even though STATUS says the
+    folder still holds messages (observed: list_messages returning [] for
+    INBOX and Archive right after a batch of archives). An empty result
+    for a folder whose EXISTS is non-zero is settled for SETTLE_DELAY and
+    retried once; a non-empty result, or a genuinely empty folder, is
+    returned as-is. At most one extra SEARCH + one STATUS — no polling.
+    """
+    uids = _search_uids(client, criteria)
+    if not uids and (_folder_exists(client, folder) or 0) > 0:
+        logger.info(
+            f"SEARCH empty but EXISTS > 0 in {folder!r} "
+            f"(iCloud sync lag); settling {SETTLE_DELAY}s and retrying once"
+        )
+        time.sleep(SETTLE_DELAY)
+        uids = _search_uids(client, criteria)
+    return uids
+
 # ── Folder / label helpers ─────────────────────────────────────────────────────
 
 def _validate_folder_name(name: str, what: str = "folder") -> str:
@@ -444,7 +482,7 @@ def list_messages(
     account = _resolve_account(account)
     with imap_session(account) as client:
         _select(client, folder)
-        uids = _search_uids(client, ["ALL"])[-limit:]
+        uids = _search_uids_settled(client, folder, ["ALL"])[-limit:]
         result = _fetch_messages(client, uids)
     logger.info(f"Listed {len(result)} messages from {folder}")
     return result
@@ -495,7 +533,7 @@ def search_messages(
         criteria = ["ALL"]
     with imap_session(account) as client:
         _select(client, folder)
-        uids = _search_uids(client, criteria)[-limit:]
+        uids = _search_uids_settled(client, folder, criteria)[-limit:]
         result = _fetch_messages(client, uids)
     logger.info(f"Search in {folder} returned {len(result)} messages")
     return result
@@ -970,7 +1008,7 @@ def delete_folder(name: str, account: str | None = None) -> dict:
     account = _resolve_account(account)
     with imap_session(account) as client:
         _select(client, name)
-        uids = _search_uids(client, ["ALL"])
+        uids = _search_uids_settled(client, name, ["ALL"])
         if uids:
             raise RuntimeError(
                 f"Folder {name!r} is not empty ({len(uids)} messages); move them out first"
