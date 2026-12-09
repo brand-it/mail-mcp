@@ -23,6 +23,11 @@ from mail_helpers import (
     text_part_subtype,
     text_part_charset,
     attachment_names,
+    decode_cte,
+    walk_parts,
+    preferred_text_part,
+    attachment_fnames,
+    part_content,
 )
 
 
@@ -52,6 +57,9 @@ def run_tests():
         else:
             print(f"  ✗ {label}: got {actual!r}, expected {expected!r}")
             failed += 1
+
+    def assert_true(label, cond):
+        assert_eq(label, bool(cond), True)
 
     # ── parse_list_line ──
     print("parse_list_line:")
@@ -254,6 +262,111 @@ def run_tests():
         b'(APPLICATION (PDF (NAME \\"b (2).pdf\\")))"'
     )
     assert_eq("two paren filenames", attachment_names(s_paren2), ["a (1).pdf", "b (2).pdf"])
+
+    # ── decode_cte ──
+    print("\ndecode_cte:")
+    assert_eq("qp decode", decode_cte(b"Hello=20world\r\n", "quoted-printable"),
+              b"Hello world\r\n")
+    assert_eq("qp soft line break", decode_cte(b"abc=\r\ndef", "quoted-printable"),
+              b"abcdef")
+    assert_eq("b64 decode", decode_cte(b"SGVsbG8=", "base64"), b"Hello")
+    assert_eq("b64 with newline", decode_cte(b"SGVsbG8=\n", "base64"), b"Hello")
+    assert_eq("7bit passthrough", decode_cte(b"raw", "7bit"), b"raw")
+    assert_eq("none passthrough", decode_cte(b"raw", None), b"raw")
+
+    # ── walk_parts / preferred_text_part / attachment_fnames ──
+    print("\nwalk_parts / preferred_text_part / attachment_fnames:")
+    from email import message_from_bytes
+    sample = (
+        b"Subject: s\r\n"
+        b"MIME-Version: 1.0\r\n"
+        b'Content-Type: multipart/mixed; boundary="B"\r\n'
+        b"\r\n"
+        b"--B\r\n"
+        b"Content-Type: text/html; charset=utf-8\r\n"
+        b"\r\n"
+        b"<p>one</p>\r\n"
+        b"--B\r\n"
+        b"Content-Type: text/plain; charset=us-ascii\r\n"
+        b"\r\n"
+        b"two\r\n"
+        b"--B\r\n"
+        b'Content-Type: application/pdf; name="a.pdf"\r\n'
+        b"\r\n"
+        b"%PDF\r\n"
+        b"--B--\r\n"
+    )
+    msg = message_from_bytes(sample)
+    parts = walk_parts(msg)
+    assert_eq("three leaf parts", [no for no, _ in parts], ["1", "2", "3"])
+    pref = preferred_text_part(msg)
+    assert_eq("prefers plain over html", pref.get_payload(), "two")
+    assert_eq("attachment names", attachment_fnames(msg), ["a.pdf"])
+
+    # Nested multipart/related: numbers follow the MIME tree.
+    nested = (
+        b"MIME-Version: 1.0\r\n"
+        b'Content-Type: multipart/alternative; boundary="A"\r\n'
+        b"\r\n"
+        b"--A\r\n"
+        b'Content-Type: multipart/related; boundary="R"\r\n'
+        b"\r\n"
+        b"--R\r\n"
+        b"Content-Type: text/html\r\n"
+        b"\r\n"
+        b"<p>h</p>\r\n"
+        b"--R\r\n"
+        b'Content-Type: image/png; name="img.png"\r\n'
+        b"\r\n"
+        b"PNG\r\n"
+        b"--R--\r\n"
+        b"--A\r\n"
+        b"Content-Type: text/plain\r\n"
+        b"\r\n"
+        b"t\r\n"
+        b"--A--\r\n"
+    )
+    nmsg = message_from_bytes(nested)
+    assert_eq("nested numbers", [no for no, _ in walk_parts(nmsg)],
+              ["1.1", "1.2", "2"])
+    assert_eq("nested prefers plain (2)", preferred_text_part(nmsg).get_payload(),
+              "t")
+    assert_eq("nested attachment", attachment_fnames(nmsg), ["img.png"])
+
+    # Simple message: one leaf, empty part number.
+    simple = message_from_bytes(b"Content-Type: text/plain\r\n\r\nbody")
+    assert_eq("simple walk", [no for no, _ in walk_parts(simple)], [""])
+    assert_true("simple preferred", preferred_text_part(simple) is not None)
+
+    # No text part.
+    no_text = message_from_bytes(
+        b'Content-Type: application/pdf; name="x.pdf"\r\n\r\nPDF')
+    assert_eq("no text part", preferred_text_part(no_text), None)
+    assert_eq("its name listed", attachment_fnames(no_text), ["x.pdf"])
+
+    # HTML-only: the html part is the fallback.
+    html_only = message_from_bytes(
+        b'Content-Type: multipart/mixed; boundary="B"\r\n\r\n'
+        b"--B\r\nContent-Type: text/html\r\n\r\n<p>x</p>\r\n--B--\r\n")
+    assert_eq("html fallback", preferred_text_part(html_only).get_content_type(),
+              "text/html")
+
+    # ── part_content ──
+    print("\npart_content:")
+    assert_eq("qp content", part_content(b"plain=20text\r\n", "quoted-printable",
+                                         "us-ascii"), "plain text\r\n")
+    assert_eq("b64 content", part_content(b"SGVsbG8=", "base64", "us-ascii"),
+              "Hello")
+    assert_eq("raw passthrough", part_content(b"just text", None, None),
+              "just text")
+    # Server that prepends the part's headers: parsed and stripped.
+    raw_hdrs = (b"Content-Type: text/plain; charset=us-ascii\r\n"
+                b"Content-Transfer-Encoding: quoted-printable\r\n"
+                b"\r\nwith=20headers\r\n")
+    assert_eq("part headers stripped", part_content(raw_hdrs, None, None),
+              "with headers\r\n")
+    # Empty part.
+    assert_eq("empty content", part_content(b"", "quoted-printable", None), "")
 
     print(f"\nResults: {passed} passed, {failed} failed")
     return failed == 0

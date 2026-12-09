@@ -5,6 +5,7 @@ import imaplib
 import smtplib
 import contextvars
 from contextlib import contextmanager
+from email import message_from_bytes
 from email.message import EmailMessage
 from email.utils import make_msgid
 from mcp.server.fastmcp import FastMCP
@@ -20,10 +21,10 @@ from mail_helpers import (
     make_snippet,
     decode_body,
     strip_html,
-    text_part_index,
-    text_part_subtype,
-    text_part_charset,
-    attachment_names,
+    walk_parts,
+    preferred_text_part,
+    attachment_fnames,
+    part_content,
 )
 logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger("mail-mcp")
@@ -46,6 +47,9 @@ DEFAULT_LIMIT = 20
 MAX_LIMIT = 100
 # Socket timeout for IMAP/SMTP so a dead network can't hang a tool call.
 IO_TIMEOUT = 30
+# How many bytes of the body read_message fetches to recover the MIME
+# structure of a multipart message (iCloud rejects BODY[STRUCTURE]).
+READ_BODY_CAP = 200000
 
 # Multi-account config: MAIL_CONFIG_FILE (path) or MAIL_CONFIG (inline JSON).
 # {"accounts": {id: {imap_host, imap_user, ...}}, "tokens": {token: [account ids]}}.
@@ -359,6 +363,14 @@ def _check_message_exists(client, folder: str, uid: int) -> None:
         raise RuntimeError(f"Message not found: uid {uid} in {folder}")
 
 
+def _store_flag(client, uid: int, flag: str, add: bool) -> None:
+    """UID STORE +FLAGS/-FLAGS on the selected (writable) mailbox."""
+    op = "+FLAGS" if add else "-FLAGS"
+    status, data = client.uid("STORE", str(uid), op, f"({flag})")
+    if status != "OK":
+        raise RuntimeError(f"STORE {op} ({flag}) failed for uid {uid}: {data}")
+
+
 def _move_to_standard(uid: int, target: str, folder: str, account: str | None,
                       action: str) -> dict:
     """Move a message to a standard mailbox (Archive / Junk), creating it
@@ -489,6 +501,97 @@ def search_messages(
     return result
 
 
+def _fetch_full_body(client, uid: int) -> bytes:
+    """The message's full body (BODY.PEEK[TEXT]) — the fallback for when the
+    capped structure fetch is truncated."""
+    status, data = client.uid("FETCH", str(uid), "BODY.PEEK[TEXT]")
+    if status != "OK":
+        raise RuntimeError(f"FETCH failed: {data}")
+    precs = parse_fetch_stream(rebuild_fetch_stream(data))
+    if not precs:
+        raise RuntimeError(f"Message not found: uid {uid}")
+    ppayload = parse_fetch_payload(precs[0]["payload"])
+    return next((v for k, v in ppayload["items"].items()
+                 if k.startswith("BODY[TEXT]")), b"")
+
+
+def _fetch_part(client, uid: int, part_no: str, cte: str | None,
+                charset: str | None) -> str:
+    """The full text of one part: fetch BODY.PEEK[<part_no>] and decode it.
+
+    The part's CTE/charset come from the structure parse (iCloud's part
+    literals carry no part headers of their own).
+    """
+    status, data = client.uid("FETCH", str(uid), f"BODY.PEEK[{part_no}]")
+    if status != "OK":
+        raise RuntimeError(f"FETCH failed: {data}")
+    precs = parse_fetch_stream(rebuild_fetch_stream(data))
+    if not precs:
+        raise RuntimeError(f"Message not found: uid {uid}")
+    ppayload = parse_fetch_payload(precs[0]["payload"])
+    raw = ppayload["items"].get(f"BODY[{part_no}]", b"")
+    return part_content(raw, cte, charset)
+
+
+def _text_of_part(part) -> tuple[str, bool]:
+    """(text, is_html) from a fully-parsed text part (CTE + charset decoded)."""
+    raw = part.get_payload(decode=True) or b""
+    text = decode_body(raw, part.get_content_charset())
+    if part.get_content_type().lower() == "text/html":
+        return strip_html(text), True
+    return text, False
+
+
+def _read_body(client, uid: int, header_raw: bytes, body_raw: bytes) -> tuple[str, bool, list[str]]:
+    """(body, is_html, attachments) for a message.
+
+    Recovers the MIME structure from the top-level headers plus the capped
+    body fetch, then fetches only the preferred text part in full —
+    attachment binaries are never fetched. Falls back to a full-body fetch
+    when the cap truncates the structure.
+    """
+    structure = message_from_bytes(header_raw + b"\r\n" + body_raw)
+    top_ct = structure.get_content_type().lower()
+
+    if top_ct.startswith("text/"):
+        # Simple message: the body is the (possibly capped) body fetch.
+        if len(body_raw) >= READ_BODY_CAP:
+            body_raw = _fetch_full_body(client, uid)
+        text = part_content(
+            body_raw,
+            structure.get("Content-Transfer-Encoding"),
+            structure.get_content_charset(),
+        )
+        is_html = top_ct == "text/html"
+        if is_html:
+            text = strip_html(text)
+        return text, is_html, attachment_fnames(structure)
+
+    preferred = preferred_text_part(structure)
+    if preferred is None:
+        if len(body_raw) >= READ_BODY_CAP:
+            # The cap may have cut the structure: re-parse the full body.
+            full = _fetch_full_body(client, uid)
+            structure = message_from_bytes(header_raw + b"\r\n" + full)
+            preferred = preferred_text_part(structure)
+        if preferred is None:
+            return "", False, attachment_fnames(structure)
+        # The full body is in hand — take the part's content from the parse.
+        text, is_html = _text_of_part(preferred)
+        return text, is_html, attachment_fnames(structure)
+
+    part_no = next(no for no, p in walk_parts(structure) if p is preferred)
+    text = _fetch_part(
+        client, uid, part_no,
+        preferred.get("Content-Transfer-Encoding"),
+        preferred.get_content_charset(),
+    )
+    is_html = preferred.get_content_type().lower() == "text/html"
+    if is_html:
+        text = strip_html(text)
+    return text, is_html, attachment_fnames(structure)
+
+
 @mcp.tool()
 def read_message(uid: int, folder: str = DEFAULT_FOLDER, account: str | None = None) -> dict:
     """Read one message by UID.
@@ -503,14 +606,17 @@ def read_message(uid: int, folder: str = DEFAULT_FOLDER, account: str | None = N
         {"uid", "subject", "from", "to", "cc", "date", "message_id", "body",
         "is_html", "attachments"}. `body` is the text body (text/plain
         preferred; HTML with tags stripped otherwise). `attachments` lists
-        attachment filenames; their content is not fetched.
+        attachment filenames; their content is not returned.
     """
     account = _resolve_account(account)
     with imap_session(account) as client:
         _select(client, folder)
+        # iCloud rejects BODY[STRUCTURE] (Parse Error), so the structure is
+        # recovered from the top-level headers plus a capped body fetch; the
+        # text part is then fetched in full on its own.
         status, data = client.uid(
             "FETCH", str(uid),
-            "(UID FLAGS BODY.PEEK[HEADER] BODY.PEEK[STRUCTURE])",
+            f"(UID FLAGS BODY.PEEK[HEADER] BODY.PEEK[TEXT]<0.{READ_BODY_CAP}>)",
         )
         if status != "OK":
             raise RuntimeError(f"FETCH failed: {data}")
@@ -520,26 +626,11 @@ def read_message(uid: int, folder: str = DEFAULT_FOLDER, account: str | None = N
         payload = parse_fetch_payload(records[0]["payload"])
         if payload["uid"] != uid:
             raise RuntimeError(f"Message not found: uid {uid} in {folder}")
-        headers = parse_headers(payload["items"].get("BODY[HEADER]", b""))
-        structure = payload["items"].get("BODY[STRUCTURE]", b"")
-
-        # Fetch only the text part (never the attachment binaries).
-        body = ""
-        is_html = False
-        part_no = text_part_index(structure)
-        if part_no is not None:
-            status, pdata = client.uid("FETCH", str(uid), f"BODY.PEEK[{part_no}]")
-            if status == "OK":
-                precs = parse_fetch_stream(rebuild_fetch_stream(pdata))
-                if precs:
-                    ppayload = parse_fetch_payload(precs[0]["payload"])
-                    raw = ppayload["items"].get(f"BODY[{part_no}]", b"")
-                    text = decode_body(raw, text_part_charset(structure, part_no))
-                    if text_part_subtype(structure, part_no) == "html":
-                        body = strip_html(text)
-                        is_html = True
-                    else:
-                        body = text
+        header_raw = payload["items"].get("BODY[HEADER]", b"")
+        body_raw = next((v for k, v in payload["items"].items()
+                         if k.startswith("BODY[TEXT]")), b"")
+        headers = parse_headers(header_raw)
+        body, is_html, attachments = _read_body(client, uid, header_raw, body_raw)
 
     result = {
         "uid": uid,
@@ -551,10 +642,68 @@ def read_message(uid: int, folder: str = DEFAULT_FOLDER, account: str | None = N
         "message_id": headers.get("Message-Id", ""),
         "body": body,
         "is_html": is_html,
-        "attachments": attachment_names(structure),
+        "attachments": attachments,
     }
     logger.info(f"Read message {uid} from {folder}")
     return result
+
+
+@mcp.tool()
+def mark_read(
+    uid: int,
+    folder: str = DEFAULT_FOLDER,
+    unread: bool = False,
+    account: str | None = None,
+) -> dict:
+    """Mark a message read or unread.
+
+    Args:
+        uid: The message UID (from list_messages / search_messages).
+        folder: Folder the message is in (default INBOX).
+        unread: Set True to mark the message unread; the default marks it read.
+        account: Mail account id from the mail config (default: the env-var
+            "default" account).
+
+    Returns:
+        {"uid", "folder", "read"} — `read` is the message's state after the
+        change.
+    """
+    account = _resolve_account(account)
+    with imap_session(account) as client:
+        _select(client, folder, readonly=False)
+        _check_message_exists(client, folder, uid)
+        _store_flag(client, uid, "\\Seen", add=not unread)
+    logger.info(f"{'Unmarked read' if unread else 'Marked read'} message {uid} in {folder}")
+    return {"uid": uid, "folder": folder, "read": not unread}
+
+
+@mcp.tool()
+def star(
+    uid: int,
+    folder: str = DEFAULT_FOLDER,
+    starred: bool = True,
+    account: str | None = None,
+) -> dict:
+    """Star or unstar a message (the \\Flagged flag).
+
+    Args:
+        uid: The message UID (from list_messages / search_messages).
+        folder: Folder the message is in (default INBOX).
+        starred: Set False to unstar; the default stars the message.
+        account: Mail account id from the mail config (default: the env-var
+            "default" account).
+
+    Returns:
+        {"uid", "folder", "starred"} — `starred` is the message's state
+        after the change.
+    """
+    account = _resolve_account(account)
+    with imap_session(account) as client:
+        _select(client, folder, readonly=False)
+        _check_message_exists(client, folder, uid)
+        _store_flag(client, uid, "\\Flagged", add=starred)
+    logger.info(f"{'Unstarred' if not starred else 'Starred'} message {uid} in {folder}")
+    return {"uid": uid, "folder": folder, "starred": starred}
 
 
 @mcp.tool()

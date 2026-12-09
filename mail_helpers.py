@@ -3,7 +3,9 @@
 Pure functions over bytes/strings — no network. Everything here is unit
 tested in mail_helpers_test.py.
 """
+import base64
 import html as _html
+import quopri
 import re
 from email import message_from_bytes
 from email.header import decode_header, make_header
@@ -430,3 +432,89 @@ def attachment_names(structure_bytes: bytes) -> list[str]:
             continue
         _collect_names(part, names)
     return names
+
+
+# ── MIME structure from raw message bytes ─────────────────────────────────────
+
+def decode_cte(raw: bytes, cte: str | None) -> bytes:
+    """Decode a part's content per its Content-Transfer-Encoding.
+
+    quoted-printable and base64 are decoded; anything else (7bit, 8bit,
+    binary, or none) is returned as-is.
+    """
+    cte = (cte or "").strip().lower()
+    if cte == "quoted-printable":
+        return quopri.decodestring(raw)
+    if cte == "base64":
+        return base64.b64decode(raw, validate=False)
+    return raw
+
+
+def walk_parts(msg) -> list[tuple[str, object]]:
+    """Leaf parts of a parsed message, in document order.
+
+    Returns [(imap_part_no, part), ...] where imap_part_no is the IMAP
+    BODY[<n>] number ("1", "2", "1.1", ...) that matches the MIME tree, and
+    "" for a top-level simple (non-multipart) message. `msg` is a compat32
+    Message (email.message_from_bytes).
+    """
+    out: list[tuple[str, object]] = []
+
+    def walk(part, prefix: str) -> None:
+        if part.is_multipart():
+            children = part.get_payload()
+            if isinstance(children, list):
+                for i, child in enumerate(children, 1):
+                    no = f"{prefix}.{i}" if prefix else str(i)
+                    walk(child, no)
+                return
+        out.append((prefix, part))
+
+    walk(msg, "")
+    return out
+
+
+def preferred_text_part(msg):
+    """The first text/plain leaf part, else the first text/* leaf part; None
+    when the message carries no text part."""
+    first = None
+    for _no, part in walk_parts(msg):
+        ctype = part.get_content_type().lower()
+        if not ctype.startswith("text/"):
+            continue
+        if first is None:
+            first = part
+        if ctype == "text/plain":
+            return part
+    return first
+
+
+def attachment_fnames(msg) -> list[str]:
+    """Filenames of the leaf parts that carry one (the attachments), in
+    document order; RFC 2047 encoded-words decoded."""
+    names: list[str] = []
+    for _no, part in walk_parts(msg):
+        name = part.get_filename()
+        if name:
+            names.append(_decode_header(name))
+    return names
+
+
+def part_content(raw: bytes, cte: str | None = None,
+                 charset: str | None = None) -> str:
+    """The text of a fetched part's content (a BODY[<n>] literal).
+
+    The literal is the part's content, CTE-encoded. Some servers prepend the
+    part's MIME headers; when present they are parsed and the content, CTE
+    and charset are taken from them. The result is CTE- and charset-decoded
+    text.
+    """
+    first_line = raw.split(b"\n", 1)[0].rstrip(b"\r")
+    if re.match(rb"^[A-Za-z][A-Za-z0-9-]*:", first_line):
+        sub = message_from_bytes(raw)
+        if not sub.is_multipart() and sub.get_payload(decode=True) is not None:
+            return decode_body(
+                sub.get_payload(decode=True),
+                sub.get_content_charset() or charset,
+            )
+    return decode_body(decode_cte(raw, cte), charset)

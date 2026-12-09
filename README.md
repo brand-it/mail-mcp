@@ -13,7 +13,9 @@ All tools take an optional `account` argument (see [Multi-account & token access
 | `list_folders` | List mail folders (INBOX, Sent Messages, Drafts, Junk, user folders) with unseen counts. |
 | `list_messages` | Most recent N messages in a folder (default INBOX, N default 20, cap 100): uid, subject, from, date, snippet, flagged/unread. |
 | `search_messages` | IMAP SEARCH within a folder: optional sender, subject, since/before dates, unread. Same result shape as `list_messages`. |
-| `read_message` | One message by uid: full headers (from, to, cc, subject, date, message-id) + text body (text/plain preferred; HTML with tags stripped otherwise). Lists attachment filenames without fetching their content. |
+| `read_message` | One message by uid: full headers (from, to, cc, subject, date, message-id) + text body (text/plain preferred; HTML with tags stripped otherwise). Lists attachment filenames; their content is not returned. |
+| `mark_read` | Mark a message read or unread: `uid`, optional `folder`, `unread` flag (default marks read). Toggles the `\Seen` flag. |
+| `star` | Star or unstar a message: `uid`, optional `folder`, `starred` flag (default stars). Toggles the `\Flagged` flag. |
 | `send_message` | Send via SMTP STARTTLS (port 587): to, subject, body (text or html), optional cc/bcc. Returns the Message-ID. |
 | `add_labels` | Add labels to a message: `uid`, `labels` (list), optional `folder`. iCloud has no native labels — each label is a mailbox holding a copy of the message (the model iCloud's own web UI uses). Label mailboxes are created on first use; re-adding a label is a no-op. |
 | `remove_labels` | Remove labels from a message: delete its copies from the label mailboxes. The message in its folder is untouched. |
@@ -150,7 +152,9 @@ Each script prints `Results: N passed, M failed` and exits non-zero on failure.
 
 ### How reads work
 
-`list_messages` / `search_messages` issue one `UID SEARCH`, take the newest N UIDs, and fetch them in a **single range FETCH** (`UID FLAGS BODY.PEEK[HEADER] BODY.PEEK[TEXT]<0:500>`) — headers plus the first 500 bytes of the first text part, from which the snippet is built. `read_message` fetches `BODY[STRUCTURE]` first (the MIME map, no content), picks the text part (text/plain preferred), fetches only that part, and lists attachment filenames from the structure — attachment binaries are never downloaded.
+`list_messages` / `search_messages` issue one `UID SEARCH`, take the newest N UIDs, and fetch them in a **single range FETCH** (`UID FLAGS BODY.PEEK[HEADER] BODY.PEEK[TEXT]<0:500>`) — headers plus the first 500 bytes of the first text part, from which the snippet is built.
+
+`read_message` issues one combined FETCH: the top-level headers plus the first 200 KB of the body. The MIME structure is parsed from that (iCloud rejects `BODY[STRUCTURE]` with a Parse Error, so the structure can't be fetched directly), the preferred text part is located (text/plain preferred, else the first text part), and only that part is then fetched in full — attachment binaries are never fetched. If the 200 KB cap truncates the structure (a text part whose headers sit beyond it), the full body is fetched and parsed instead. A simple `text/*` message is read straight from the capped body fetch.
 
 ## File structure
 

@@ -1,4 +1,4 @@
-"""Unit tests for server.py — the five MCP tools with IMAP/SMTP fully mocked.
+"""Unit tests for server.py — the MCP tools with IMAP/SMTP fully mocked.
 
 No network: FakeIMAP stands in for imaplib.IMAP4_SSL and FakeSMTP for
 smtplib.SMTP; canned responses mirror imaplib's real data shape (literals
@@ -68,50 +68,137 @@ LIST_DATA = build_fetch_data([
     (3, 107, [], HDR[107], b"Body three"),
 ])
 
-# Structure: multipart/mixed — part 1 text/plain, part 2 text/html, part 3 pdf.
-STRUCT_WIRE = (
-    b'"(HEADER (CONTENT-TYPE (MULTIPART (MIXED)))) '
-    b'(TEXT (PLAIN (CHARSET US-ASCII))) '
-    b'(TEXT (HTML (CHARSET US-ASCII))) '
-    b'(APPLICATION (PDF (NAME \\"report.pdf\\")))"'
+# ── read_message canned data ──────────────────────────────────────────────────
+# The top-level header block, as BODY[HEADER] returns it.
+TOP_HDR = (
+    b"From: alice@example.com\r\n"
+    b"Subject: Hello\r\n"
+    b"Date: Mon, 01 Jun 2026 10:00:00 +0000\r\n"
+    b"Message-Id: <m105@example.com>\r\n"
+    b"MIME-Version: 1.0\r\n"
+    b'Content-Type: multipart/mixed; boundary="B1"\r\n'
 )
-STRUCT_DATA = [
-    (f"1 (UID 105 FLAGS () BODY[HEADER] {{{len(HDR[105])}}}".encode(), HDR[105]),
-    b" BODY[STRUCTURE] " + STRUCT_WIRE + b")",
-]
-PLAIN_BODY = b"Hello, plain body.\r\n"
-PART_DATA = [
-    (f"1 (UID 105 BODY[1] {{{len(PLAIN_BODY)}}}".encode(), PLAIN_BODY),
+# A capped body fetch: the multipart body (part headers + content).
+CAPPED_BODY = (
+    b"--B1\r\n"
+    b"Content-Type: text/plain; charset=us-ascii\r\n"
+    b"Content-Transfer-Encoding: quoted-printable\r\n"
+    b"\r\n"
+    b"Hello, plain=20body.\r\n"
+    b"--B1\r\n"
+    b"Content-Type: text/html; charset=us-ascii\r\n"
+    b"\r\n"
+    b"<html><body><p>Hi <b>there</b></p></body></html>\r\n"
+    b"--B1\r\n"
+    b'Content-Type: application/pdf; name="report.pdf"\r\n'
+    b'Content-Disposition: attachment; filename="report.pdf"\r\n'
+    b"Content-Transfer-Encoding: base64\r\n"
+    b"\r\n"
+    b"JVBERi0xLjQ=\r\n"
+    b"--B1--\r\n"
+)
+COMBO_DATA = [
+    (f"1 (UID 105 FLAGS () BODY[HEADER] {{{len(TOP_HDR)}}}".encode(), TOP_HDR),
+    (f" BODY[TEXT]<0> {{{len(CAPPED_BODY)}}}".encode(), CAPPED_BODY),
     b")",
 ]
-# Structure with only an HTML text part.
-STRUCT_HTML_WIRE = (
-    b'"(HEADER (CONTENT-TYPE (MULTIPART (MIXED)))) '
-    b'(TEXT (HTML (CHARSET US-ASCII))) '
-    b'(APPLICATION (PDF (NAME \\"x.pdf\\")))"'
-)
-STRUCT_HTML_DATA = [
-    (f"1 (UID 105 FLAGS () BODY[HEADER] {{{len(HDR[105])}}}".encode(), HDR[105]),
-    b" BODY[STRUCTURE] " + STRUCT_HTML_WIRE + b")",
+# iCloud's part fetch: the part's content only, CTE-encoded, no part headers.
+PART_1_RAW = b"Hello, plain=20body.\r\n"
+PART_DATA = [
+    (f"1 (UID 105 BODY[1] {{{len(PART_1_RAW)}}}".encode(), PART_1_RAW),
+    b")",
 ]
-HTML_BODY = b"<html><body><p>Hi <b>there</b></p></body></html>"
+# Multipart with only an HTML text part.
+TOP_HDR_HTML = TOP_HDR.replace(b"mixed; boundary=\"B1\"", b"alternative; boundary=\"B2\"")
+CAPPED_BODY_HTML = (
+    b"--B2\r\n"
+    b"Content-Type: text/html; charset=us-ascii\r\n"
+    b"\r\n"
+    b"<html><body><p>Hi <b>there</b></p></body></html>\r\n"
+    b"--B2\r\n"
+    b'Content-Type: application/pdf; name="x.pdf"\r\n'
+    b"\r\n"
+    b"PDFDATA\r\n"
+    b"--B2--\r\n"
+)
+COMBO_HTML_DATA = [
+    (f"1 (UID 105 FLAGS () BODY[HEADER] {{{len(TOP_HDR_HTML)}}}".encode(), TOP_HDR_HTML),
+    (f" BODY[TEXT]<0> {{{len(CAPPED_BODY_HTML)}}}".encode(), CAPPED_BODY_HTML),
+    b")",
+]
+PART_1_HTML_RAW = b"<html><body><p>Hi <b>there</b></p></body></html>\r\n"
 PART_HTML_DATA = [
-    (f"1 (UID 105 BODY[1] {{{len(HTML_BODY)}}}".encode(), HTML_BODY),
+    (f"1 (UID 105 BODY[1] {{{len(PART_1_HTML_RAW)}}}".encode(), PART_1_HTML_RAW),
     b")",
 ]
 # Nested: multipart/related (html + image) as part 1, pdf as part 2.
-STRUCT_NESTED_WIRE = (
-    b'"(HEADER (CONTENT-TYPE (MULTIPART (RELATED)))) '
-    b'(MULTIPART (RELATED) (TEXT (HTML (CHARSET US-ASCII))) '
-    b'(IMAGE (PNG (NAME \\"img.png\\")))) '
-    b'(APPLICATION (PDF (NAME \\"report.pdf\\")))"'
+TOP_HDR_NESTED = TOP_HDR.replace(b"mixed; boundary=\"B1\"", b"mixed; boundary=\"B3\"")
+CAPPED_BODY_NESTED = (
+    b"--B3\r\n"
+    b'Content-Type: multipart/related; boundary="B4"\r\n'
+    b"\r\n"
+    b"--B4\r\n"
+    b"Content-Type: text/html; charset=us-ascii\r\n"
+    b"\r\n"
+    b"<html><body><p>Hi <b>there</b></p></body></html>\r\n"
+    b"--B4\r\n"
+    b'Content-Type: image/png; name="img.png"\r\n'
+    b"\r\n"
+    b"PNGDATA\r\n"
+    b"--B4--\r\n"
+    b"--B3\r\n"
+    b'Content-Type: application/pdf; name="report.pdf"\r\n'
+    b"\r\n"
+    b"PDFDATA\r\n"
+    b"--B3--\r\n"
 )
-STRUCT_NESTED_DATA = [
-    (f"1 (UID 105 FLAGS () BODY[HEADER] {{{len(HDR[105])}}}".encode(), HDR[105]),
-    b" BODY[STRUCTURE] " + STRUCT_NESTED_WIRE + b")",
+COMBO_NESTED_DATA = [
+    (f"1 (UID 105 FLAGS () BODY[HEADER] {{{len(TOP_HDR_NESTED)}}}".encode(), TOP_HDR_NESTED),
+    (f" BODY[TEXT]<0> {{{len(CAPPED_BODY_NESTED)}}}".encode(), CAPPED_BODY_NESTED),
+    b")",
 ]
+PART_1_1_RAW = b"<html><body><p>Hi <b>there</b></p></body></html>\r\n"
 PART_NESTED_DATA = [
-    (f"1 (UID 105 BODY[1.1] {{{len(HTML_BODY)}}}".encode(), HTML_BODY),
+    (f"1 (UID 105 BODY[1.1] {{{len(PART_1_1_RAW)}}}".encode(), PART_1_1_RAW),
+    b")",
+]
+# Simple text message (top-level text/*).
+TOP_HDR_SIMPLE = (
+    b"From: dave@example.com\r\n"
+    b"Subject: Simple\r\n"
+    b"Date: Thu, 04 Jun 2026 08:00:00 +0000\r\n"
+    b"Message-Id: <m108@example.com>\r\n"
+    b"Content-Type: text/plain; charset=us-ascii\r\n"
+    b"Content-Transfer-Encoding: quoted-printable\r\n"
+)
+SIMPLE_BODY = b"Simple=20body text.\r\n"
+COMBO_SIMPLE_DATA = [
+    (f"1 (UID 108 FLAGS () BODY[HEADER] {{{len(TOP_HDR_SIMPLE)}}}".encode(), TOP_HDR_SIMPLE),
+    (f" BODY[TEXT]<0> {{{len(SIMPLE_BODY)}}}".encode(), SIMPLE_BODY),
+    b")",
+]
+# Truncated structure: the capped body cuts part 1's header, so no text part
+# is visible; the full-body fallback carries it.
+TOP_HDR_TRUNC = TOP_HDR.replace(b"mixed; boundary=\"B1\"", b"mixed; boundary=\"B5\"")
+CAPPED_TRUNC = b"--B5\r\nContent-Type: application/p"
+FULL_BODY_TRUNC = (
+    b"--B5\r\n"
+    b'Content-Type: application/pdf; name="big.pdf"\r\n'
+    b"\r\n"
+    b"PDFDATA\r\n"
+    b"--B5\r\n"
+    b"Content-Type: text/plain; charset=us-ascii\r\n"
+    b"\r\n"
+    b"Full body text.\r\n"
+    b"--B5--\r\n"
+)
+COMBO_TRUNC_DATA = [
+    (f"1 (UID 105 FLAGS () BODY[HEADER] {{{len(TOP_HDR_TRUNC)}}}".encode(), TOP_HDR_TRUNC),
+    (f" BODY[TEXT]<0> {{{len(CAPPED_TRUNC)}}}".encode(), CAPPED_TRUNC),
+    b")",
+]
+FULL_BODY_DATA = [
+    (f"1 (UID 105 BODY[TEXT] {{{len(FULL_BODY_TRUNC)}}}".encode(), FULL_BODY_TRUNC),
     b")",
 ]
 
@@ -120,13 +207,14 @@ class FakeIMAP:
     """Stands in for imaplib.IMAP4_SSL; records every command it gets."""
 
     def __init__(self, uids=(), list_lines=LIST_LINES, unseen=None,
-                 structure=STRUCT_DATA, part=PART_DATA, list_data=LIST_DATA,
-                 reject_colon_snippet=False):
+                 combo=COMBO_DATA, part=PART_DATA, full_body=None,
+                 list_data=LIST_DATA, reject_colon_snippet=False):
         self.uids = list(uids)
         self.list_lines = list(list_lines)
         self.unseen = unseen or {}
-        self.structure = structure
+        self.combo = combo
         self.part = part
+        self.full_body = full_body
         self.list_data = list_data
         self.reject_colon_snippet = reject_colon_snippet
         self.commands = []
@@ -150,16 +238,20 @@ class FakeIMAP:
             return ("OK", [b" ".join(str(u).encode() for u in self.uids)])
         if cmd == "FETCH":
             spec = args[1]
-            if "STRUCTURE" in spec:
-                return ("OK", self.structure)
-            if re.match(r"BODY\.PEEK\[[\d.]+\]", spec):
+            if re.match(r"BODY\.PEEK\[[\d.]+\]$", spec):
                 return ("OK", self.part)
+            if spec == "BODY.PEEK[TEXT]":
+                if self.full_body is None:
+                    raise AssertionError("unexpected full-body fetch")
+                return ("OK", self.full_body)
             if "<0.500>" in spec:
                 return ("OK", build_fetch_data_dot([
                     (1, 105, ["\\Seen"], HDR[105], b"Old body one."),
                     (2, 106, ["\\Flagged"], HDR[106], b"Body two " * 40),
                     (3, 107, [], HDR[107], b"Body three"),
                 ]))
+            if "BODY.PEEK[TEXT]<0." in spec:
+                return ("OK", self.combo)
             if self.reject_colon_snippet:
                 raise imaplib.IMAP4.error(
                     "UID command error: BAD [b'Parse Error']")
@@ -301,11 +393,27 @@ class FakeIMAPStore:
             return ("OK", [(f"1 (UID {uid} FLAGS () BODY[HEADER] {{{len(hdr)}}}".encode(), hdr), b")"])
         if cmd == "STORE":
             uid = int(args[0])
+            op, flags = args[1], args[2]
             m = next((x for x in msgs if x["uid"] == uid), None)
             if m is None:
                 return ("NO", [b"[NONEXISTENT] no such message"])
-            m["deleted"] = True
-            return ("OK", [f"1 (UID {uid} FLAGS (\\Deleted))".encode()])
+            flag = flags.strip("() ")
+            if flag == "\\Deleted":
+                m["deleted"] = True
+            elif flag == "\\Seen":
+                m["seen"] = (op == "+FLAGS")
+            elif flag == "\\Flagged":
+                m["flagged"] = (op == "+FLAGS")
+            else:
+                raise AssertionError(f"unsupported STORE flag: {flags!r}")
+            new_flags = []
+            if m.get("seen"):
+                new_flags.append("\\Seen")
+            if m.get("flagged"):
+                new_flags.append("\\Flagged")
+            if m.get("deleted"):
+                new_flags.append("\\Deleted")
+            return ("OK", [f"1 (UID {uid} FLAGS ({' '.join(new_flags)}))".encode()])
         raise AssertionError(f"unexpected uid command: {cmd} {args}")
 
     def expunge(self):
@@ -453,6 +561,7 @@ def run_tests():
 
     # ── read_message ──
     print("\nread_message:")
+    cap_spec = f"(UID FLAGS BODY.PEEK[HEADER] BODY.PEEK[TEXT]<0.{server.READ_BODY_CAP}>)"
     fake = FakeIMAP()
     with with_fake(fake) as f:
         msg = server.read_message(105)
@@ -460,16 +569,17 @@ def run_tests():
     assert_eq("subject", msg["subject"], "Hello")
     assert_eq("from", msg["from"], "alice@example.com")
     assert_eq("message_id", msg["message_id"], "<m105@example.com>")
-    assert_eq("body (plain preferred)", msg["body"], "Hello, plain body.\r\n")
+    assert_eq("body (plain preferred, CTE decoded)", msg["body"],
+              "Hello, plain body.\r\n")
     assert_eq("is_html", msg["is_html"], False)
     assert_eq("attachment names", msg["attachments"], ["report.pdf"])
-    # Fetched the structure, then only the text part — never the pdf.
+    # One combined fetch (headers + capped body), then only the text part —
+    # never the pdf.
     specs = [c[3] for c in f.commands if c[0] == "uid" and c[1] == "FETCH"]
-    assert_eq("fetch specs", specs,
-              ["(UID FLAGS BODY.PEEK[HEADER] BODY.PEEK[STRUCTURE])", "BODY.PEEK[1]"])
+    assert_eq("fetch specs", specs, [cap_spec, "BODY.PEEK[1]"])
 
     # HTML-only message: tags stripped, is_html True.
-    fake = FakeIMAP(structure=STRUCT_HTML_DATA, part=PART_HTML_DATA)
+    fake = FakeIMAP(combo=COMBO_HTML_DATA, part=PART_HTML_DATA)
     with with_fake(fake):
         msg = server.read_message(105)
     assert_true("html body has no tags", "<" not in msg["body"])
@@ -479,7 +589,7 @@ def run_tests():
     assert_eq("html attachment", msg["attachments"], ["x.pdf"])
 
     # Nested multipart/related: the text part is 1.1 (html), fetched dotted.
-    fake = FakeIMAP(structure=STRUCT_NESTED_DATA, part=PART_NESTED_DATA)
+    fake = FakeIMAP(combo=COMBO_NESTED_DATA, part=PART_NESTED_DATA)
     with with_fake(fake) as f:
         msg = server.read_message(105)
     assert_eq("nested part fetched dotted",
@@ -489,14 +599,85 @@ def run_tests():
     assert_true("nested text kept", "Hi" in msg["body"])
     assert_eq("nested attachments", msg["attachments"], ["img.png", "report.pdf"])
 
+    # Simple text message: the capped body is the whole body; no part fetch.
+    fake = FakeIMAP(combo=COMBO_SIMPLE_DATA)
+    with with_fake(fake) as f:
+        msg = server.read_message(108)
+    assert_eq("simple body (CTE decoded)", msg["body"], "Simple body text.\r\n")
+    assert_eq("simple from", msg["from"], "dave@example.com")
+    assert_eq("simple is_html", msg["is_html"], False)
+    assert_eq("simple no attachments", msg["attachments"], [])
+    specs = [c[3] for c in f.commands if c[0] == "uid" and c[1] == "FETCH"]
+    assert_eq("simple: one fetch, no part fetch", specs, [cap_spec])
+
+    # Truncated structure: no text part in the capped body -> the full-body
+    # fallback is fetched and parsed.
+    orig_cap = server.READ_BODY_CAP
+    server.READ_BODY_CAP = len(CAPPED_TRUNC)
+    try:
+        fake = FakeIMAP(combo=COMBO_TRUNC_DATA, full_body=FULL_BODY_DATA)
+        with with_fake(fake) as f:
+            msg = server.read_message(105)
+        assert_eq("fallback: body from full fetch", msg["body"], "Full body text.")
+        assert_eq("fallback: attachment listed", msg["attachments"], ["big.pdf"])
+        specs = [c[3] for c in f.commands if c[0] == "uid" and c[1] == "FETCH"]
+        assert_true("fallback: full-body fetch issued", "BODY.PEEK[TEXT]" in specs)
+    finally:
+        server.READ_BODY_CAP = orig_cap
+
     # Not found: imaplib returns [None] when a FETCH matches no messages.
-    fake = FakeIMAP(structure=[None], part=[None])
+    fake = FakeIMAP(combo=[None])
     with with_fake(fake):
         try:
             server.read_message(999)
             assert_eq("not found raises", "no error", "RuntimeError")
         except RuntimeError as e:
             assert_eq("not found raises", "RuntimeError", "RuntimeError")
+            assert_true("error names the uid", "999" in str(e))
+
+    # ── mark_read / star ──
+    print("\nmark_read / star:")
+    fake = FakeIMAPStore()
+    with with_fake(fake) as f:
+        out = server.mark_read(105)
+    assert_eq("result", out, {"uid": 105, "folder": "INBOX", "read": True})
+    assert_true("seen set", fake.folders["INBOX"][0]["seen"])
+    assert_eq("writable select", f.commands[0], ("select", "INBOX", False))
+    assert_eq("existence check", f.commands[1], ("uid", "FETCH", "105", "(UID)"))
+    assert_eq("store +FLAGS", f.commands[2],
+              ("uid", "STORE", "105", "+FLAGS", "(\\Seen)"))
+
+    fake = FakeIMAPStore()
+    with with_fake(fake) as f:
+        out = server.mark_read(105, unread=True)
+    assert_eq("unread result", out, {"uid": 105, "folder": "INBOX", "read": False})
+    assert_eq("seen cleared", fake.folders["INBOX"][0]["seen"], False)
+    assert_eq("store -FLAGS", f.commands[2],
+              ("uid", "STORE", "105", "-FLAGS", "(\\Seen)"))
+
+    fake = FakeIMAPStore()
+    with with_fake(fake) as f:
+        out = server.star(105)
+    assert_eq("star result", out, {"uid": 105, "folder": "INBOX", "starred": True})
+    assert_true("flagged set", fake.folders["INBOX"][0]["flagged"])
+    assert_eq("store +FLAGS flagged", f.commands[2],
+              ("uid", "STORE", "105", "+FLAGS", "(\\Flagged)"))
+
+    fake = FakeIMAPStore()
+    with with_fake(fake) as f:
+        out = server.star(105, starred=False)
+    assert_eq("unstar result", out, {"uid": 105, "folder": "INBOX", "starred": False})
+    assert_eq("flagged cleared", fake.folders["INBOX"][0]["flagged"], False)
+    assert_eq("store -FLAGS flagged", f.commands[2],
+              ("uid", "STORE", "105", "-FLAGS", "(\\Flagged)"))
+
+    fake = FakeIMAPStore()
+    with with_fake(fake):
+        try:
+            server.mark_read(999)
+            assert_eq("missing message raises", "no error", "RuntimeError")
+        except RuntimeError as e:
+            assert_eq("missing message raises", "RuntimeError", "RuntimeError")
             assert_true("error names the uid", "999" in str(e))
 
     # ── send_message ──
@@ -957,10 +1138,11 @@ def run_tests():
     # ── tool registration ──
     print("\ntool registration:")
     tools = sorted(t.name for t in server.mcp._tool_manager.list_tools())
-    assert_eq("twelve tools", tools,
+    assert_eq("fourteen tools", tools,
               ["add_labels", "archive_message", "create_folder", "delete_folder",
-               "list_folders", "list_messages", "move_message", "move_to_junk",
-               "read_message", "remove_labels", "search_messages", "send_message"])
+               "list_folders", "list_messages", "mark_read", "move_message",
+               "move_to_junk", "read_message", "remove_labels", "search_messages",
+               "send_message", "star"])
     for t in server.mcp._tool_manager.list_tools():
         acc = t.parameters.get("properties", {}).get("account", {})
         assert_true(f"{t.name} has optional account param",
