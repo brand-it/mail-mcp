@@ -10,6 +10,7 @@ Usage:
 import os
 import re
 import sys
+import imaplib
 from contextlib import contextmanager
 sys.path.insert(0, ".")
 
@@ -39,6 +40,18 @@ def build_fetch_data(entries):
         flags_str = " ".join(flags)
         data.append((f"{seq} (UID {uid} FLAGS ({flags_str}) BODY[HEADER] {{{len(hdr)}}}".encode(), hdr))
         data.append((f" BODY[TEXT]<0:500> {{{len(txt)}}}".encode(), txt))
+        data.append(b")")
+    return data
+
+
+def build_fetch_data_dot(entries):
+    """Like build_fetch_data, but the partial-fetch item is echoed back as
+    BODY[TEXT]<0> — the shape iCloud sends for the dot syntax."""
+    data = []
+    for seq, uid, flags, hdr, txt in entries:
+        flags_str = " ".join(flags)
+        data.append((f"{seq} (UID {uid} FLAGS ({flags_str}) BODY[HEADER] {{{len(hdr)}}}".encode(), hdr))
+        data.append((f" BODY[TEXT]<0> {{{len(txt)}}}".encode(), txt))
         data.append(b")")
     return data
 
@@ -107,13 +120,15 @@ class FakeIMAP:
     """Stands in for imaplib.IMAP4_SSL; records every command it gets."""
 
     def __init__(self, uids=(), list_lines=LIST_LINES, unseen=None,
-                 structure=STRUCT_DATA, part=PART_DATA, list_data=LIST_DATA):
+                 structure=STRUCT_DATA, part=PART_DATA, list_data=LIST_DATA,
+                 reject_colon_snippet=False):
         self.uids = list(uids)
         self.list_lines = list(list_lines)
         self.unseen = unseen or {}
         self.structure = structure
         self.part = part
         self.list_data = list_data
+        self.reject_colon_snippet = reject_colon_snippet
         self.commands = []
 
     def select(self, folder, readonly=False):
@@ -139,8 +154,166 @@ class FakeIMAP:
                 return ("OK", self.structure)
             if re.match(r"BODY\.PEEK\[[\d.]+\]", spec):
                 return ("OK", self.part)
+            if "<0.500>" in spec:
+                return ("OK", build_fetch_data_dot([
+                    (1, 105, ["\\Seen"], HDR[105], b"Old body one."),
+                    (2, 106, ["\\Flagged"], HDR[106], b"Body two " * 40),
+                    (3, 107, [], HDR[107], b"Body three"),
+                ]))
+            if self.reject_colon_snippet:
+                raise imaplib.IMAP4.error(
+                    "UID command error: BAD [b'Parse Error']")
             return ("OK", self.list_data)
         raise AssertionError(f"unexpected uid command: {cmd} {args}")
+
+    def logout(self):
+        self.commands.append(("logout",))
+
+
+class FakeIMAPStore:
+    """Stateful IMAP fake for the write tools: folders hold message dicts.
+
+    message = {"uid": int, "message_id": str, "subject": str}
+    Mirrors iCloud's verified behavior: select/create/delete return NO
+    (they do not raise) for missing / ALREADYEXISTS; _simple_command
+    raises on BAD; COPY/MOVE arrive via _simple_command with a quoted
+    target mailbox (imaplib's uid() would not quote it); STORE \\Deleted
+    + EXPUNGE remove the message; SEARCH HEADER Message-ID is the
+    cross-folder identity (iCloud has no SEARCH MESSAGEID).
+    """
+
+    def __init__(self, folders=None):
+        if folders is None:
+            folders = {
+                "INBOX": [
+                    {"uid": 105, "message_id": "<m105@example.com>", "subject": "Hello"},
+                    {"uid": 106, "message_id": "<m106@example.com>", "subject": "World"},
+                ],
+                "Sent Messages": [
+                    {"uid": 201, "message_id": "<s201@example.com>", "subject": "Sent one"},
+                ],
+                "Junk": [],
+                "Archive": [],
+                "Taxes": [
+                    {"uid": 301, "message_id": "<t301@example.com>", "subject": "Tax doc"},
+                ],
+            }
+        self.folders = folders
+        self.selected = None
+        self.commands = []
+
+    # ── imaplib plumbing the server relies on ──
+
+    def _quote(self, arg):
+        if isinstance(arg, str):
+            arg = arg.encode()
+        arg = arg.replace(b"\\", b"\\\\").replace(b'"', b'\\"')
+        return b'"' + arg + b'"'
+
+    def _unquote(self, arg):
+        s = arg.decode()
+        if s.startswith('"') and s.endswith('"'):
+            s = s[1:-1].replace('\\"', '"').replace("\\\\", "\\")
+        return s
+
+    def _simple_command(self, name, *args):
+        """Mirror imaplib: dispatch, raise on BAD, return (typ, data) on NO."""
+        if name.upper() == "UID" and args[0].upper() in ("COPY", "MOVE"):
+            return self._uid_copy_move(args[0].upper(), args[1], args[2])
+        raise AssertionError(f"unexpected _simple_command: {name} {args}")
+
+    def _uid_copy_move(self, sub, uid, quoted_target):
+        self.commands.append(("uid", sub, uid, self._unquote(quoted_target)))
+        uid = int(uid)
+        target = self._unquote(quoted_target)
+        if self.selected is None or self.selected not in self.folders:
+            raise AssertionError(f"{sub} issued with no selected folder")
+        src = self.folders[self.selected]
+        msg = next((m for m in src if m["uid"] == uid), None)
+        if msg is None:
+            return ("NO", [b"[NONEXISTENT] no such message"])
+        if target not in self.folders:
+            return ("NO", [b"[NONEXISTENT] Mailbox does not exist"])
+        new_uid = max((m["uid"] for m in self.folders[target]), default=0) + 1
+        self.folders[target].append({**msg, "uid": new_uid})
+        if sub == "MOVE":
+            src.remove(msg)
+        return ("OK", [None])
+
+    # ── imaplib API ──
+
+    def select(self, folder, readonly=False):
+        self.commands.append(("select", folder, readonly))
+        if folder not in self.folders:
+            self.selected = None
+            return ("NO", [b"[NONEXISTENT] Mailbox does not exist"])
+        self.selected = folder
+        return ("OK", [str(len(self.folders[folder])).encode()])
+
+    def list(self):
+        self.commands.append(("list",))
+        lines = []
+        for name in self.folders:
+            q = name.replace("\\", "\\\\").replace('"', '\\"')
+            lines.append(f'() "/" "{q}"'.encode())
+        return ("OK", lines)
+
+    def create(self, name):
+        self.commands.append(("create", name))
+        if name in self.folders:
+            return ("NO", [b"[ALREADYEXISTS] Mailbox already exists"])
+        self.folders[name] = []
+        return ("OK", [b"CREATE completed"])
+
+    def delete(self, name):
+        self.commands.append(("delete", name))
+        if name not in self.folders:
+            return ("NO", [b"[NONEXISTENT] Mailbox does not exist"])
+        del self.folders[name]
+        return ("OK", [b"DELETE completed"])
+
+    def uid(self, cmd, *args):
+        self.commands.append(("uid", cmd) + args)
+        cmd = cmd.upper()
+        msgs = self.folders.get(self.selected, [])
+        if cmd == "SEARCH":
+            criteria = args[1:]
+            if "HEADER" in criteria:
+                i = criteria.index("HEADER")
+                field = criteria[i + 1].lower().replace("-", "_")
+                value = criteria[i + 2].strip('"')
+                matches = [m["uid"] for m in msgs if m.get(field) == value]
+            elif criteria[-1] == "ALL":
+                matches = [m["uid"] for m in msgs]
+            else:
+                raise AssertionError(f"unsupported SEARCH criteria: {criteria}")
+            return ("OK", [b" ".join(str(u).encode() for u in matches)] if matches else [None])
+        if cmd == "FETCH":
+            uid = int(args[0])
+            spec = args[1]
+            m = next((x for x in msgs if x["uid"] == uid), None)
+            if m is None:
+                return ("OK", [None])
+            if "BODY" not in spec:
+                return ("OK", [(f"1 (UID {uid} FLAGS ())".encode(), b"")])
+            hdr = (f"From: sender@example.com\r\nSubject: {m['subject']}\r\n"
+                   f"Message-Id: {m['message_id']}\r\n").encode()
+            return ("OK", [(f"1 (UID {uid} FLAGS () BODY[HEADER] {{{len(hdr)}}}".encode(), hdr), b")"])
+        if cmd == "STORE":
+            uid = int(args[0])
+            m = next((x for x in msgs if x["uid"] == uid), None)
+            if m is None:
+                return ("NO", [b"[NONEXISTENT] no such message"])
+            m["deleted"] = True
+            return ("OK", [f"1 (UID {uid} FLAGS (\\Deleted))".encode()])
+        raise AssertionError(f"unexpected uid command: {cmd} {args}")
+
+    def expunge(self):
+        self.commands.append(("expunge",))
+        self.folders[self.selected] = [
+            m for m in self.folders.get(self.selected, []) if not m.get("deleted")
+        ]
+        return ("OK", [None])
 
     def logout(self):
         self.commands.append(("logout",))
@@ -246,6 +419,18 @@ def run_tests():
         msgs = server.list_messages()
     assert_eq("empty folder", msgs, [])
     assert_true("no FETCH issued", not any(c[0] == "uid" and c[1] == "FETCH" for c in f.commands))
+
+    # iCloud syntax fallback: the server rejects the colon partial-fetch
+    # and accepts the dot; the tool still works and both attempts are recorded.
+    fake = FakeIMAP(uids=[105, 106, 107], reject_colon_snippet=True)
+    with with_fake(fake) as f:
+        msgs = server.list_messages()
+    assert_eq("fallback: three messages", len(msgs), 3)
+    assert_eq("fallback: snippet from dot syntax", msgs[0]["snippet"], "Body three")
+    assert_eq("fallback: both specs attempted",
+              [c[3] for c in f.commands if c[0] == "uid" and c[1] == "FETCH"],
+              ["(UID FLAGS BODY.PEEK[HEADER] BODY.PEEK[TEXT]<0:500>)",
+               "(UID FLAGS BODY.PEEK[HEADER] BODY.PEEK[TEXT]<0.500>)"])
 
     # ── search_messages ──
     print("\nsearch_messages:")
@@ -518,11 +703,264 @@ def run_tests():
         server.smtplib.SMTP = orig_smtp2
         server.ACCOUNTS = orig_accounts
 
+    # ── add_labels ──
+    print("\nadd_labels:")
+    fake = FakeIMAPStore()
+    with with_fake(fake) as f:
+        out = server.add_labels(105, ["Notes"])
+    assert_eq("result", out, {"uid": 105, "folder": "INBOX",
+                              "added": ["Notes"], "already_labeled": []})
+    assert_true("label mailbox created", "Notes" in f.folders)
+    copy = f.folders["Notes"][-1]
+    assert_eq("copy carries the Message-ID", copy["message_id"], "<m105@example.com>")
+    assert_true("copy got a fresh uid", copy["uid"] != 105)
+    assert_eq("original still in INBOX", [m["uid"] for m in f.folders["INBOX"]], [105, 106])
+    # Command contract: readonly select + header fetch for the Message-ID,
+    # LIST, CREATE, readonly select of the label, HEADER search, then a
+    # writable select of the source and a COPY (target unquoted in the
+    # recorded command: the fake unquotes it).
+    assert_eq("readonly select first", f.commands[0], ("select", "INBOX", True))
+    assert_eq("fetch the header", f.commands[1],
+              ("uid", "FETCH", "105", "BODY.PEEK[HEADER]"))
+    assert_true("LIST before create", f.commands[2][0] == "list")
+    assert_eq("create the label", f.commands[3], ("create", "Notes"))
+    assert_eq("search by Message-ID header",
+              [c for c in f.commands if c[0] == "uid" and c[1] == "SEARCH"],
+              [("uid", "SEARCH", None, "HEADER", "Message-ID", "\"<m105@example.com>\"")])
+    assert_eq("copy from a writable select",
+              f.commands[-3], ("select", "INBOX", False))
+    assert_eq("copy target", f.commands[-2], ("uid", "COPY", "105", "Notes"))
+
+    # Existing label mailbox: no CREATE; multiple labels at once.
+    fake = FakeIMAPStore()
+    with with_fake(fake) as f:
+        out = server.add_labels(105, ["Taxes", "HomeCare"])
+    assert_eq("added both", out["added"], ["Taxes", "HomeCare"])
+    assert_true("no create for existing label",
+                not any(c == ("create", "Taxes") for c in f.commands))
+    assert_eq("created the missing one", [c for c in f.commands if c[0] == "create"],
+              [("create", "HomeCare")])
+    assert_eq("copy into Taxes", f.folders["Taxes"][-1]["message_id"], "<m105@example.com>")
+    assert_eq("copy into HomeCare", f.folders["HomeCare"][-1]["message_id"], "<m105@example.com>")
+
+    # Idempotent: the label the message already has is not re-copied.
+    fake = FakeIMAPStore()
+    with with_fake(fake):
+        server.add_labels(105, ["Taxes"])
+        out = server.add_labels(105, ["Taxes"])
+    assert_eq("second add is a no-op", out, {"uid": 105, "folder": "INBOX",
+                                             "added": [], "already_labeled": ["Taxes"]})
+    assert_eq("no duplicate copy", len(fake.folders["Taxes"]), 2)
+
+    # Errors: empty labels, bad names, missing message.
+    fake = FakeIMAPStore()
+    with with_fake(fake):
+        try:
+            server.add_labels(105, [])
+            assert_eq("empty labels raises", "no error", "ValueError")
+        except ValueError:
+            assert_eq("empty labels raises", "ValueError", "ValueError")
+        try:
+            server.add_labels(105, ["a/b"])
+            assert_eq("slash in label raises", "no error", "ValueError")
+        except ValueError:
+            assert_eq("slash in label raises", "ValueError", "ValueError")
+        try:
+            server.add_labels(999, ["Notes"])
+            assert_eq("missing message raises", "no error", "RuntimeError")
+        except RuntimeError as e:
+            assert_eq("missing message raises", "RuntimeError", "RuntimeError")
+            assert_true("error names the uid", "999" in str(e))
+
+    # ── remove_labels ──
+    print("\nremove_labels:")
+    fake = FakeIMAPStore()
+    with with_fake(fake):
+        server.add_labels(105, ["Taxes", "Notes"])
+        out = server.remove_labels(105, ["Taxes", "Notes"])
+    assert_eq("result", out, {"uid": 105, "folder": "INBOX",
+                              "removed": ["Taxes", "Notes"], "not_labeled": []})
+    assert_eq("Taxes back to its original content",
+              [m["uid"] for m in fake.folders["Taxes"]], [301])
+    assert_eq("Notes empty", fake.folders["Notes"], [])
+    assert_eq("original untouched", [m["uid"] for m in fake.folders["INBOX"]], [105, 106])
+    # Command contract: writable select of the label, HEADER search,
+    # STORE +FLAGS (\\Deleted), EXPUNGE.
+    assert_true("writable select of the label",
+                ("select", "Taxes", False) in fake.commands)
+    assert_true("store deleted flag",
+                any(c[0] == "uid" and c[1] == "STORE" and c[3] == "+FLAGS"
+                    and c[4] == "(\\Deleted)" for c in fake.commands))
+    assert_true("expunged", any(c == ("expunge",) for c in fake.commands))
+
+    # Label not present / mailbox missing: reported, nothing touched.
+    fake = FakeIMAPStore()
+    with with_fake(fake):
+        out = server.remove_labels(105, ["Taxes", "Nope"])
+    assert_eq("not_labeled", out["not_labeled"], ["Taxes", "Nope"])
+    assert_eq("removed", out["removed"], [])
+    assert_eq("Taxes untouched", [m["uid"] for m in fake.folders["Taxes"]], [301])
+
+    # All copies removed when the label mailbox holds several.
+    fake = FakeIMAPStore()
+    with with_fake(fake):
+        server.add_labels(105, ["Notes"])
+        fake.folders["Notes"].append({"uid": 999, "message_id": "<m105@example.com>",
+                                     "subject": "Hello"})  # a duplicate copy
+        out = server.remove_labels(105, ["Notes"])
+    assert_eq("both copies gone", out["removed"], ["Notes"])
+    assert_eq("Notes empty", fake.folders["Notes"], [])
+
+    # Errors: empty labels, missing message.
+    fake = FakeIMAPStore()
+    with with_fake(fake):
+        try:
+            server.remove_labels(105, [])
+            assert_eq("empty labels raises", "no error", "ValueError")
+        except ValueError:
+            assert_eq("empty labels raises", "ValueError", "ValueError")
+        try:
+            server.remove_labels(999, ["Taxes"])
+            assert_eq("missing message raises", "no error", "RuntimeError")
+        except RuntimeError:
+            assert_eq("missing message raises", "RuntimeError", "RuntimeError")
+
+    # ── move_message ──
+    print("\nmove_message:")
+    fake = FakeIMAPStore()
+    with with_fake(fake) as f:
+        out = server.move_message(105, "Sent Messages")
+    assert_eq("result", out, {"moved": True, "uid": 105, "from": "INBOX",
+                              "to": "Sent Messages"})
+    assert_eq("gone from INBOX", [m["uid"] for m in f.folders["INBOX"]], [106])
+    moved = f.folders["Sent Messages"][-1]
+    assert_eq("landed in Sent Messages", moved["message_id"], "<m105@example.com>")
+    assert_true("fresh uid in the target", moved["uid"] != 105)
+    assert_eq("writable select of the source", f.commands[0], ("select", "INBOX", False))
+    assert_eq("existence check", f.commands[1], ("uid", "FETCH", "105", "(UID)"))
+    assert_eq("move issued (target unquoted in the record)", f.commands[-2],
+              ("uid", "MOVE", "105", "Sent Messages"))
+
+    # Move back, and move out of a non-INBOX folder. UIDs are per-folder:
+    # the moved message has a fresh uid in the target.
+    fake = FakeIMAPStore()
+    with with_fake(fake):
+        server.move_message(105, "Junk")
+        junk_uid = fake.folders["Junk"][-1]["uid"]
+        assert_true("fresh uid in Junk", junk_uid != 105)
+        out = server.move_message(junk_uid, "INBOX", folder="Junk")
+    assert_eq("back in INBOX", out["to"], "INBOX")
+    assert_true("INBOX has it again (fresh uid, same Message-ID)",
+                any(m["message_id"] == "<m105@example.com>" for m in fake.folders["INBOX"]))
+    assert_eq("Junk empty", fake.folders["Junk"], [])
+
+    # Errors: same folder, missing target, missing message, bad name.
+    fake = FakeIMAPStore()
+    with with_fake(fake):
+        try:
+            server.move_message(105, "INBOX")
+            assert_eq("same folder raises", "no error", "ValueError")
+        except ValueError:
+            assert_eq("same folder raises", "ValueError", "ValueError")
+        try:
+            server.move_message(105, "NoSuchFolder")
+            assert_eq("missing target raises", "no error", "RuntimeError")
+        except RuntimeError as e:
+            assert_eq("missing target raises", "RuntimeError", "RuntimeError")
+            assert_true("error names the target", "NoSuchFolder" in str(e))
+        try:
+            server.move_message(999, "Junk")
+            assert_eq("missing message raises", "no error", "RuntimeError")
+        except RuntimeError as e:
+            assert_eq("missing message raises", "RuntimeError", "RuntimeError")
+            assert_true("error names the uid", "999" in str(e))
+        try:
+            server.move_message(105, "a/b")
+            assert_eq("bad target name raises", "no error", "ValueError")
+        except ValueError:
+            assert_eq("bad target name raises", "ValueError", "ValueError")
+
+    # ── archive_message ──
+    print("\narchive_message:")
+    fake = FakeIMAPStore()  # default folders include an empty Archive
+    with with_fake(fake):
+        out = server.archive_message(105)
+    assert_eq("result", out, {"moved": True, "uid": 105, "from": "INBOX", "to": "Archive"})
+    assert_eq("in Archive", fake.folders["Archive"][-1]["message_id"], "<m105@example.com>")
+    assert_eq("gone from INBOX", [m["uid"] for m in fake.folders["INBOX"]], [106])
+
+    # Archive created when the account has none.
+    fake = FakeIMAPStore(folders={"INBOX": [
+        {"uid": 105, "message_id": "<m105@example.com>", "subject": "Hello"}]})
+    with with_fake(fake) as f:
+        server.archive_message(105)
+    assert_true("Archive created", "Archive" in fake.folders)
+    assert_true("created via CREATE", ("create", "Archive") in f.commands)
+
+    # ── move_to_junk ──
+    print("\nmove_to_junk:")
+    fake = FakeIMAPStore()
+    with with_fake(fake):
+        out = server.move_to_junk(106)
+    assert_eq("result", out, {"moved": True, "uid": 106, "from": "INBOX", "to": "Junk"})
+    assert_eq("in Junk", fake.folders["Junk"][-1]["message_id"], "<m106@example.com>")
+    assert_eq("gone from INBOX", [m["uid"] for m in fake.folders["INBOX"]], [105])
+
+    # ── create_folder / delete_folder ──
+    print("\ncreate_folder / delete_folder:")
+    fake = FakeIMAPStore()
+    with with_fake(fake):
+        out = server.create_folder("New Folder")
+    assert_eq("created", out, {"created": "New Folder"})
+    assert_true("in the store", "New Folder" in fake.folders)
+
+    fake = FakeIMAPStore()
+    with with_fake(fake):
+        try:
+            server.create_folder("Junk")
+            assert_eq("existing folder raises", "no error", "RuntimeError")
+        except RuntimeError as e:
+            assert_eq("existing folder raises", "RuntimeError", "RuntimeError")
+            assert_true("error names the folder", "Junk" in str(e))
+        try:
+            server.create_folder("a/b")
+            assert_eq("bad name raises", "no error", "ValueError")
+        except ValueError:
+            assert_eq("bad name raises", "ValueError", "ValueError")
+
+    fake = FakeIMAPStore()
+    with with_fake(fake):
+        server.create_folder("Scratch")
+        out = server.delete_folder("Scratch")
+    assert_eq("deleted", out, {"deleted": "Scratch"})
+    assert_true("gone from the store", "Scratch" not in fake.folders)
+
+    fake = FakeIMAPStore()
+    with with_fake(fake):
+        try:
+            server.delete_folder("Taxes")  # holds a message
+            assert_eq("non-empty raises", "no error", "RuntimeError")
+        except RuntimeError as e:
+            assert_eq("non-empty raises", "RuntimeError", "RuntimeError")
+            assert_true("error says not empty", "not empty" in str(e))
+        try:
+            server.delete_folder("INBOX")
+            assert_eq("INBOX raises", "no error", "ValueError")
+        except ValueError:
+            assert_eq("INBOX raises", "ValueError", "ValueError")
+        try:
+            server.delete_folder("NoSuchFolder")
+            assert_eq("missing folder raises", "no error", "RuntimeError")
+        except RuntimeError:
+            assert_eq("missing folder raises", "RuntimeError", "RuntimeError")
+
     # ── tool registration ──
     print("\ntool registration:")
     tools = sorted(t.name for t in server.mcp._tool_manager.list_tools())
-    assert_eq("five tools", tools,
-              ["list_folders", "list_messages", "read_message", "search_messages", "send_message"])
+    assert_eq("twelve tools", tools,
+              ["add_labels", "archive_message", "create_folder", "delete_folder",
+               "list_folders", "list_messages", "move_message", "move_to_junk",
+               "read_message", "remove_labels", "search_messages", "send_message"])
     for t in server.mcp._tool_manager.list_tools():
         acc = t.parameters.get("properties", {}).get("account", {})
         assert_true(f"{t.name} has optional account param",

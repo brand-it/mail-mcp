@@ -192,9 +192,13 @@ def _q(s: str) -> str:
     return '"' + s.replace("\\", "\\\\").replace('"', '\\"') + '"'
 
 
-def _select(client, folder: str) -> None:
-    """Open a folder read-only (EXAMINE) — polite: no \\Seen side effects."""
-    status, data = client.select(folder, readonly=True)
+def _select(client, folder: str, readonly: bool = True) -> None:
+    """Open a folder (EXAMINE by default) — polite: no \\Seen side effects.
+
+    readonly=False (SELECT) is for the write tools, which must issue
+    COPY/MOVE/STORE from a writable selection.
+    """
+    status, data = client.select(folder, readonly=readonly)
     if status != "OK":
         raise RuntimeError(f"Cannot open folder {folder!r}: {data}")
 
@@ -208,10 +212,22 @@ def _fetch_messages(client, uids: list[int]) -> list[dict]:
     if not uids:
         return []
     first, last = uids[0], uids[-1]
-    status, data = client.uid(
-        "FETCH", f"{first}:{last}",
-        "(UID FLAGS BODY.PEEK[HEADER] BODY.PEEK[TEXT]<0:500>)",
-    )
+    # iCloud rejects the RFC 3516 colon syntax for partial fetches
+    # (BODY[TEXT]<0:500>) and only accepts the older RFC 2087 dot syntax
+    # (BODY[TEXT]<0.500>); other servers take the colon. Try the standard
+    # first, fall back to the dot.
+    status, data, last_err = None, None, None
+    for spec in ("(UID FLAGS BODY.PEEK[HEADER] BODY.PEEK[TEXT]<0:500>)",
+                 "(UID FLAGS BODY.PEEK[HEADER] BODY.PEEK[TEXT]<0.500>)"):
+        try:
+            status, data = client.uid("FETCH", f"{first}:{last}", spec)
+            break
+        except imaplib.IMAP4.abort:
+            raise
+        except imaplib.IMAP4.error as e:
+            last_err = e  # this partial-fetch syntax was rejected; try the next
+    if status is None:
+        raise RuntimeError(f"FETCH failed: {last_err}")
     if status != "OK":
         raise RuntimeError(f"FETCH failed: {data}")
     stream = rebuild_fetch_stream(data)
@@ -223,7 +239,11 @@ def _fetch_messages(client, uids: list[int]) -> list[dict]:
         if uid not in wanted:
             continue
         headers = parse_headers(payload["items"].get("BODY[HEADER]", b""))
-        text = decode_body(payload["items"].get("BODY[TEXT]<0:500>", b""))
+        # The server echoes the partial-fetch item back as BODY[TEXT]<0:500>
+        # (colon syntax) or BODY[TEXT]<0> (dot syntax).
+        text = next((v for k, v in payload["items"].items()
+                     if k.startswith("BODY[TEXT]<")), b"")
+        text = decode_body(text)
         flags = payload["flags"]
         results.append({
             "uid": uid,
@@ -243,6 +263,115 @@ def _search_uids(client, criteria: list[str]) -> list[int]:
     if status != "OK":
         raise RuntimeError(f"SEARCH failed: {data}")
     return [int(u) for u in (data[0] or b"").split()]
+
+# ── Folder / label helpers ─────────────────────────────────────────────────────
+
+def _validate_folder_name(name: str, what: str = "folder") -> str:
+    """Validate a user-supplied folder or label name; return it stripped."""
+    name = (name or "").strip()
+    if not name:
+        raise ValueError(f"{what} name must not be empty")
+    if "/" in name or "\\" in name:
+        raise ValueError(f"invalid {what} name {name!r}: '/' and '\\' are not allowed")
+    return name
+
+
+def _existing_folders(client) -> set[str]:
+    """The account's mailbox names (from LIST), as a set."""
+    status, data = client.list()
+    if status != "OK":
+        raise RuntimeError(f"LIST failed: {data}")
+    names = set()
+    for line in data:
+        if isinstance(line, (bytes, bytearray)) and line:
+            names.add(parse_list_line(line)["name"])
+    return names
+
+
+def _message_id_of(client, folder: str, uid: int) -> str:
+    """The message's Message-ID header — its stable identity across folders.
+
+    A message's UID differs per folder, so cross-folder operations (labels,
+    which are copies in per-label mailboxes) key on the Message-ID. Raises
+    when the message is missing or has no Message-ID.
+    """
+    status, data = client.uid("FETCH", str(uid), "BODY.PEEK[HEADER]")
+    if status != "OK":
+        raise RuntimeError(f"FETCH failed: {data}")
+    records = parse_fetch_stream(rebuild_fetch_stream(data))
+    if not records:
+        raise RuntimeError(f"Message not found: uid {uid} in {folder}")
+    payload = parse_fetch_payload(records[0]["payload"])
+    if payload["uid"] != uid:
+        raise RuntimeError(f"Message not found: uid {uid} in {folder}")
+    headers = parse_headers(payload["items"].get("BODY[HEADER]", b""))
+    message_id = headers.get("Message-Id", "")
+    if not message_id:
+        raise RuntimeError(f"Message has no Message-ID header: uid {uid} in {folder}")
+    return message_id
+
+
+def _find_uids_by_message_id(client, message_id: str) -> list[int]:
+    """UIDs in the *currently selected* mailbox carrying this Message-ID.
+
+    iCloud does not implement SEARCH MESSAGEID; the HEADER criterion does.
+    """
+    return _search_uids(client, ["HEADER", "Message-ID", _q(message_id)])
+
+
+def _uid_copy(client, uid: int, target: str) -> None:
+    """UID COPY with a quoted target mailbox.
+
+    imaplib's uid() passes the target unquoted, so folder names with spaces
+    (e.g. "Sent Messages") would be a parse error on the server.
+    """
+    status, data = client._simple_command("UID", "COPY", str(uid), client._quote(target))
+    if status != "OK":
+        raise RuntimeError(f"COPY uid {uid} -> {target!r} failed: {data}")
+
+
+def _uid_move(client, uid: int, target: str) -> None:
+    """UID MOVE (RFC 6852) with a quoted target mailbox — see _uid_copy.
+
+    iCloud does not advertise MOVE but implements it (verified).
+    """
+    status, data = client._simple_command("UID", "MOVE", str(uid), client._quote(target))
+    if status != "OK":
+        raise RuntimeError(f"MOVE uid {uid} -> {target!r} failed: {data}")
+
+
+def _ensure_folder(client, name: str, existing: set[str]) -> None:
+    """CREATE the mailbox unless it is already in `existing`."""
+    if name in existing:
+        return
+    status, data = client.create(name)
+    if status != "OK":
+        raise RuntimeError(f"Cannot create folder {name!r}: {data}")
+    existing.add(name)
+
+
+def _check_message_exists(client, folder: str, uid: int) -> None:
+    """Raise when uid is not in the currently selected folder."""
+    status, data = client.uid("FETCH", str(uid), "(UID)")
+    if status != "OK":
+        raise RuntimeError(f"FETCH failed: {data}")
+    if not data or data[0] is None:
+        raise RuntimeError(f"Message not found: uid {uid} in {folder}")
+
+
+def _move_to_standard(uid: int, target: str, folder: str, account: str | None,
+                      action: str) -> dict:
+    """Move a message to a standard mailbox (Archive / Junk), creating it
+    when the account has none. Shared by archive_message / move_to_junk."""
+    account = _resolve_account(account)
+    with imap_session(account) as client:
+        _select(client, folder, readonly=False)
+        _check_message_exists(client, folder, uid)
+        existing = _existing_folders(client)
+        _ensure_folder(client, target, existing)
+        _uid_move(client, uid, target)
+    logger.info(f"{action}: moved message {uid} from {folder} to {target}")
+    return {"moved": True, "uid": uid, "from": folder, "to": target}
 
 # ── MCP Tools ───────────────────────────────────────────────────────────────────
 
@@ -481,6 +610,227 @@ def send_message(
     message_id = msg.get("Message-ID", "")
     logger.info(f"Sent message {message_id} to {to}")
     return {"sent": True, "message_id": message_id, "to": to, "cc": cc or []}
+
+
+@mcp.tool()
+def add_labels(
+    uid: int,
+    labels: list[str],
+    folder: str = DEFAULT_FOLDER,
+    account: str | None = None,
+) -> dict:
+    """Add labels to a message.
+
+    iCloud has no native labels: each label is a mailbox holding a copy of
+    the message (the model iCloud's own web UI uses for labels). A message
+    carries a label when a copy of it is in the label's mailbox, so one
+    message can carry several labels. Label mailboxes are created on first
+    use; adding a label the message already has is a no-op.
+
+    Args:
+        uid: The message UID (from list_messages / search_messages).
+        labels: Label names to add (e.g. ["Taxes", "HomeCare"]).
+        folder: Folder the message is in (default INBOX).
+        account: Mail account id from the mail config (default: the env-var
+            "default" account).
+
+    Returns:
+        {"uid", "folder", "added", "already_labeled"} — which labels were
+        added and which the message already had.
+    """
+    if not labels:
+        raise ValueError("labels: at least one label is required")
+    clean = [_validate_folder_name(l, "label") for l in labels]
+    account = _resolve_account(account)
+    with imap_session(account) as client:
+        _select(client, folder)
+        message_id = _message_id_of(client, folder, uid)
+        existing = _existing_folders(client)
+        for name in clean:
+            _ensure_folder(client, name, existing)
+        added, already = [], []
+        for name in clean:
+            _select(client, name)
+            if _find_uids_by_message_id(client, message_id):
+                already.append(name)
+                continue
+            _select(client, folder, readonly=False)
+            _uid_copy(client, uid, name)
+            added.append(name)
+    logger.info(f"Added labels {added} to message {uid} in {folder} (already: {already})")
+    return {"uid": uid, "folder": folder, "added": added, "already_labeled": already}
+
+
+@mcp.tool()
+def remove_labels(
+    uid: int,
+    labels: list[str],
+    folder: str = DEFAULT_FOLDER,
+    account: str | None = None,
+) -> dict:
+    """Remove labels from a message: delete its copies from the label mailboxes.
+
+    The message itself (in `folder`) is untouched. Removing a label the
+    message does not have is a no-op; all copies are removed when a label
+    mailbox holds several.
+
+    Args:
+        uid: The message UID (from list_messages / search_messages).
+        labels: Label names to remove.
+        folder: Folder the message is in (default INBOX).
+        account: Mail account id from the mail config (default: the env-var
+            "default" account).
+
+    Returns:
+        {"uid", "folder", "removed", "not_labeled"}.
+    """
+    if not labels:
+        raise ValueError("labels: at least one label is required")
+    clean = [_validate_folder_name(l, "label") for l in labels]
+    account = _resolve_account(account)
+    with imap_session(account) as client:
+        _select(client, folder)
+        message_id = _message_id_of(client, folder, uid)
+        existing = _existing_folders(client)
+        removed, not_labeled = [], []
+        for name in clean:
+            if name not in existing:
+                not_labeled.append(name)
+                continue
+            _select(client, name, readonly=False)
+            uids = _find_uids_by_message_id(client, message_id)
+            if not uids:
+                not_labeled.append(name)
+                continue
+            for u in uids:
+                status, data = client.uid("STORE", str(u), "+FLAGS", "(\\Deleted)")
+                if status != "OK":
+                    raise RuntimeError(f"STORE \\Deleted failed for uid {u} in {name!r}: {data}")
+            status, data = client.expunge()
+            if status != "OK":
+                raise RuntimeError(f"EXPUNGE failed in {name!r}: {data}")
+            removed.append(name)
+    logger.info(f"Removed labels {removed} from message {uid} in {folder} (absent: {not_labeled})")
+    return {"uid": uid, "folder": folder, "removed": removed, "not_labeled": not_labeled}
+
+
+@mcp.tool()
+def move_message(
+    uid: int,
+    to_folder: str,
+    folder: str = DEFAULT_FOLDER,
+    account: str | None = None,
+) -> dict:
+    """Move a message to another folder (it is removed from the source folder).
+
+    Args:
+        uid: The message UID (from list_messages / search_messages).
+        to_folder: Destination folder name. It must exist — use
+            create_folder first for a new one.
+        folder: Folder the message is in (default INBOX).
+        account: Mail account id from the mail config (default: the env-var
+            "default" account).
+
+    Returns:
+        {"moved": True, "uid", "from", "to"}.
+    """
+    to_folder = _validate_folder_name(to_folder)
+    if to_folder == folder:
+        raise ValueError("to_folder must differ from the source folder")
+    account = _resolve_account(account)
+    with imap_session(account) as client:
+        _select(client, folder, readonly=False)
+        _check_message_exists(client, folder, uid)
+        _uid_move(client, uid, to_folder)
+    logger.info(f"Moved message {uid} from {folder} to {to_folder}")
+    return {"moved": True, "uid": uid, "from": folder, "to": to_folder}
+
+
+@mcp.tool()
+def archive_message(uid: int, folder: str = DEFAULT_FOLDER, account: str | None = None) -> dict:
+    """Archive a message: move it to the "Archive" folder (created when the
+    account has none).
+
+    Args:
+        uid: The message UID (from list_messages / search_messages).
+        folder: Folder the message is in (default INBOX).
+        account: Mail account id from the mail config (default: the env-var
+            "default" account).
+
+    Returns:
+        {"moved": True, "uid", "from", "to"}.
+    """
+    return _move_to_standard(uid, "Archive", folder, account, "archived")
+
+
+@mcp.tool()
+def move_to_junk(uid: int, folder: str = DEFAULT_FOLDER, account: str | None = None) -> dict:
+    """Move a message to the "Junk" folder (created when the account has none).
+
+    Args:
+        uid: The message UID (from list_messages / search_messages).
+        folder: Folder the message is in (default INBOX).
+        account: Mail account id from the mail config (default: the env-var
+            "default" account).
+
+    Returns:
+        {"moved": True, "uid", "from", "to"}.
+    """
+    return _move_to_standard(uid, "Junk", folder, account, "junked")
+
+
+@mcp.tool()
+def create_folder(name: str, account: str | None = None) -> dict:
+    """Create a new mail folder (also used to pre-create a label mailbox).
+
+    Args:
+        name: Folder name — no '/' or '\\'.
+        account: Mail account id from the mail config (default: the env-var
+            "default" account).
+
+    Returns:
+        {"created": name}. Fails when the folder already exists.
+    """
+    name = _validate_folder_name(name)
+    account = _resolve_account(account)
+    with imap_session(account) as client:
+        status, data = client.create(name)
+        if status != "OK":
+            raise RuntimeError(f"Cannot create folder {name!r}: {data}")
+    logger.info(f"Created folder {name}")
+    return {"created": name}
+
+
+@mcp.tool()
+def delete_folder(name: str, account: str | None = None) -> dict:
+    """Delete an empty mail folder (e.g. a label that is no longer used).
+
+    Refuses to delete INBOX or a folder that still holds messages.
+
+    Args:
+        name: Folder name.
+        account: Mail account id from the mail config (default: the env-var
+            "default" account).
+
+    Returns:
+        {"deleted": name}.
+    """
+    name = _validate_folder_name(name)
+    if name.upper() == "INBOX":
+        raise ValueError("INBOX cannot be deleted")
+    account = _resolve_account(account)
+    with imap_session(account) as client:
+        _select(client, name)
+        uids = _search_uids(client, ["ALL"])
+        if uids:
+            raise RuntimeError(
+                f"Folder {name!r} is not empty ({len(uids)} messages); move them out first"
+            )
+        status, data = client.delete(name)
+        if status != "OK":
+            raise RuntimeError(f"Cannot delete folder {name!r}: {data}")
+    logger.info(f"Deleted folder {name}")
+    return {"deleted": name}
 
 
 if __name__ == "__main__":

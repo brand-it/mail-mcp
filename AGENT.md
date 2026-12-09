@@ -4,7 +4,7 @@ Read this before working on the project. It explains how the system works end to
 
 ## What this is
 
-`mail-mcp` is an **MCP (Model Context Protocol) server** that reads and sends mail over **IMAP/SMTP**. It is built for iCloud (IMAP `imap.mail.me.com:993`, SMTP `smtp.mail.me.com:587` STARTTLS) but works with any IMAP/SMTP backend. It exposes five tools — `list_folders`, `list_messages`, `search_messages`, `read_message`, `send_message` — and serves the **streamable-HTTP** MCP transport on port `13082`.
+`mail-mcp` is an **MCP (Model Context Protocol) server** that reads, sends, and organizes mail over **IMAP/SMTP**. It is built for iCloud (IMAP `imap.mail.me.com:993`, SMTP `smtp.mail.me.com:587` STARTTLS) but works with any IMAP/SMTP backend. It exposes twelve tools — `list_folders`, `list_messages`, `search_messages`, `read_message`, `send_message`, plus message organization: `add_labels`, `remove_labels`, `move_message`, `archive_message`, `move_to_junk`, `create_folder`, `delete_folder` — and serves the **streamable-HTTP** MCP transport on port `13082`.
 
 An MCP *client* (an LLM harness, an MCP gateway, LibreChat, etc.) connects to the server's URL and calls the tools. The server talks to the mail servers using Python's stdlib `imaplib` (IMAP4_SSL), `smtplib`, and `email` — no third-party protocol library. This repo is the *server*; it is not a client.
 
@@ -39,6 +39,13 @@ Mail servers (iCloud)  ──  a named folder (default INBOX)
 | `search_messages` | — | `from_`, `subject`, `since`/`before` (YYYY-MM-DD), `unread`. String criteria are IMAP-quoted by the server (imaplib does not quote them). Same result shape as `list_messages`. |
 | `read_message` | `uid` | + `folder`. Headers + text body (text/plain preferred, else HTML with tags stripped). `attachments` = filenames only; **attachment content is never fetched**. |
 | `send_message` | `to`, `subject`, `body` | `cc`/`bcc` optional, `html` flag. STARTTLS on 587. Returns `{sent, message_id, to, cc}`. |
+| `add_labels` | `uid`, `labels` | + `folder`. Labels are per-label mailboxes holding a copy of the message (iCloud's label model). Label mailboxes are created on first use; re-adding is a no-op. Returns `{uid, folder, added, already_labeled}`. |
+| `remove_labels` | `uid`, `labels` | + `folder`. Deletes the message's copies from the label mailboxes (all of them, if duplicated); the original is untouched. Returns `{uid, folder, removed, not_labeled}`. |
+| `move_message` | `uid`, `to_folder` | + `folder`. `UID MOVE` to an existing folder (the target must exist — `create_folder` first). Returns `{moved, uid, from, to}`. |
+| `archive_message` | `uid` | + `folder`. Move to "Archive", created when the account has none. |
+| `move_to_junk` | `uid` | + `folder`. Move to "Junk", created when the account has none. |
+| `create_folder` | `name` | CREATE a mailbox. Fails when it exists. |
+| `delete_folder` | `name` | DELETE an empty mailbox (refuses INBOX and non-empty folders; e.g. dropping a label). |
 
 All tools also take `account` (optional, default `default`) — the mail account to use; gated by the session's Bearer token when one was presented (see Data flow).
 
@@ -50,7 +57,7 @@ These are the load-bearing constraints. Breaking any of them is a bug, not a sty
 
 1. **No secrets in the repo.** Credentials are runtime env vars only (`IMAP_USER`, `IMAP_PASSWORD`, `SMTP_USER`, `SMTP_PASSWORD`, …). The source must build and run without any credential baked in. Scan before pushing: `grep -rniE 'ghp_|xoxb-|password\s*=\s*[\"\x27][A-Za-z0-9]|token\s*=\s*[\"\x27][A-Za-z0-9]' .`
 2. **Polite IMAP.** Open connections lazily per call, reuse within the call, close after. No IDLE, no polling, no per-message fetch loops. One range FETCH per read call.
-3. **Read-only folders.** Reads use `select(folder, readonly=True)`. A read must never change `\Seen` or move mail.
+3. **Read-only folders.** Reads use `select(folder, readonly=True)`. A read must never change `\Seen` or move mail. (The write tools — labels, moves — use writable selects, which is their job.)
 4. **No attachment binaries in phase 1.** `read_message` uses `BODY[STRUCTURE]` to find the text part and list attachment names; it must never fetch `BODY.PEEK[ALL]` or an attachment part.
 5. **Stdlib protocol.** `imaplib` + `smtplib` + `email`. Only add a third-party protocol library if stdlib parsing proves genuinely broken for a real server, and say so in the commit/report.
 6. **Token auth is additive, never blocking.** No `MAIL_CONFIG*` set = no tokens = open access to the env-var account, exactly today's behavior. A Bearer token may only *restrict* (to its authorized accounts), never grant beyond the config. An unknown token must be treated as authorized for nothing, not as open.
@@ -82,7 +89,7 @@ Key mechanics:
 The test suite runs **without any IMAP/SMTP connection** — the network layer is mocked. This is deliberate: it makes the suite fast, deterministic, and safe to run anywhere (including CI). Two scripts, each exits non-zero on failure and prints `Results: N passed, M failed`:
 
 - `mail_helpers_test.py` — the parsers: LIST/STATUS lines, the FETCH stream/payload parser (literals, quoted strings, evil bodies), header decoding (RFC 2047), snippets, HTML stripping, BODY[STRUCTURE] parsing.
-- `server_test.py` — the five tools against `FakeIMAP` (records every command, returns canned byte streams) and `FakeSMTP`. **If you change how `server.py` issues IMAP commands, update the fake's canned responses and command assertions in the same change** — they encode the current command contract (readonly select, one SEARCH, one range FETCH, structure-then-part for reads).
+- `server_test.py` — the twelve tools against `FakeIMAP` (records every command, returns canned byte streams) and `FakeSMTP`, plus a stateful `FakeIMAPStore` for the write tools (folders hold message dicts; COPY/MOVE/STORE/EXPUNGE mutate it; it mirrors iCloud's verified behavior, including the dot partial-fetch syntax). **If you change how `server.py` issues IMAP commands, update the fakes' canned responses and command assertions in the same change** — they encode the current command contract (readonly select, one SEARCH, one range FETCH, structure-then-part for reads, quoted COPY/MOVE targets).
 
 Run locally: `pip install -r requirements.txt` then run each script. CI runs the same loop in the `test` job; it is a hard gate on the `docker` job, so a broken test blocks the image build.
 
@@ -95,6 +102,11 @@ Run locally: `pip install -r requirements.txt` then run each script. CI runs the
 - **imaplib FETCH data shape.** `uid('FETCH', ...)` returns a list of bytes lines *and* `(line, literal_bytes)` tuples (literals are split out; the `* N FETCH` framing is stripped). `rebuild_fetch_stream` restores the wire stream; don't `b"".join` the data list directly.
 - **`BODY[TEXT]` on multipart** fetches the first text/* part — used only for the 500-byte snippet in list/search. `read_message` uses the structure instead, so a multipart with HTML-then-plain still prefers the plain part.
 - **imaplib does not quote SEARCH criteria strings.** `server._q()` quotes them; if you add new criteria, quote strings the same way.
+- **imaplib does not quote COPY/MOVE target mailboxes.** `uid("MOVE", uid, "Sent Messages")` is a server-side parse error. `server._uid_copy` / `_uid_move` go through `client._simple_command("UID", ..., client._quote(target))` instead.
+- **iCloud partial-fetch syntax is the dot, not the colon.** `BODY.PEEK[TEXT]<0:500>` (RFC 3516) is rejected with `BAD Parse Error`; `BODY.PEEK[TEXT]<0.500>` (RFC 2087) works and the server echoes the item back as `BODY[TEXT]<0>`. `_fetch_messages` tries the colon first and falls back to the dot, so other backends keep working.
+- **Labels are mailboxes, not flags.** iCloud has no `X-GM-LABELS`; a label is a top-level mailbox holding a copy of the message (what iCloud's web UI does). Cross-folder identity is the Message-ID header (`UID SEARCH HEADER Message-ID "<...>"` — iCloud does not implement `SEARCH MESSAGEID`). UIDs are per-folder: a moved/copied message gets a fresh UID in the target.
+- **`MOVE` works although not advertised.** iCloud's CAPABILITY omits MOVE (RFC 6852), but `UID MOVE` is implemented and verified; the move tools use it (atomic, one round trip).
+- **Deletes lag.** `STORE \\Deleted` + `EXPUNGE` works, but iCloud's push-service sync means a fresh connection sees the removal only after ~5–10 s. Don't verify a removal in the same connection the write ran in.
 
 ## How to verify a change
 

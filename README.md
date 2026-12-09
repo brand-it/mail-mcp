@@ -1,6 +1,6 @@
 # mail-mcp
 
-An MCP (Model Context Protocol) server that reads and sends mail over IMAP/SMTP. Built for iCloud, but works with any IMAP/SMTP server. Exposes tools for listing folders, listing and searching messages, reading a message, and sending mail.
+An MCP (Model Context Protocol) server that reads, sends, and organizes mail over IMAP/SMTP. Built for iCloud, but works with any IMAP/SMTP server. Exposes tools for listing folders, listing and searching messages, reading a message, sending mail, and organizing messages (labels, moves, archive, junk, folders).
 
 Serves the **streamable-HTTP** MCP transport (default port `13082`).
 
@@ -15,6 +15,13 @@ All tools take an optional `account` argument (see [Multi-account & token access
 | `search_messages` | IMAP SEARCH within a folder: optional sender, subject, since/before dates, unread. Same result shape as `list_messages`. |
 | `read_message` | One message by uid: full headers (from, to, cc, subject, date, message-id) + text body (text/plain preferred; HTML with tags stripped otherwise). Lists attachment filenames without fetching their content. |
 | `send_message` | Send via SMTP STARTTLS (port 587): to, subject, body (text or html), optional cc/bcc. Returns the Message-ID. |
+| `add_labels` | Add labels to a message: `uid`, `labels` (list), optional `folder`. iCloud has no native labels — each label is a mailbox holding a copy of the message (the model iCloud's own web UI uses). Label mailboxes are created on first use; re-adding a label is a no-op. |
+| `remove_labels` | Remove labels from a message: delete its copies from the label mailboxes. The message in its folder is untouched. |
+| `move_message` | Move a message to another folder: `uid`, `to_folder` (must exist — `create_folder` first), optional source `folder`. |
+| `archive_message` | Archive a message: move it to the "Archive" folder (created when the account has none). |
+| `move_to_junk` | Move a message to the "Junk" folder (created when the account has none). |
+| `create_folder` | Create a new mail folder (also pre-creates a label mailbox). |
+| `delete_folder` | Delete an empty mail folder (e.g. a label you no longer use). Refuses INBOX and non-empty folders. |
 
 ## Quick start (Docker)
 
