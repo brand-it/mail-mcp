@@ -114,8 +114,10 @@ def _account_creds(account: str) -> dict:
 def _resolve_account(requested: str | None = None) -> str:
     """Check `requested` (default "default") against the session's token.
 
-    No token = open access (today's behavior). With a token, the account
-    must be in its authorized set, else PermissionError.
+    No token (None) = open access — only possible when no token config is
+    set, since the middleware rejects token-less requests otherwise.
+    With a token, the account must be in its authorized set, else
+    PermissionError.
     """
     account = requested or "default"
     auth = authorized_accounts.get()
@@ -132,8 +134,12 @@ class TokenAuthMiddleware:
     accounts (ContextVar) so the tools can gate on them. The value is set
     on every request; in stateful streamable-HTTP the session task inherits
     it from the initialize request, so the token presented at session start
-    authorizes the whole session. No Authorization header = open access;
-    an unknown token = authorized for nothing."""
+    authorizes the whole session.
+
+    With no token config, every request is open access (today's behavior).
+    With a token config, a Bearer token is required: a request without one
+    is rejected with 401, and an unknown token is authorized for nothing.
+    """
 
     def __init__(self, app):
         self.app = app
@@ -145,6 +151,20 @@ class TokenAuthMiddleware:
             if auth.lower().startswith("bearer "):
                 token = auth[7:].strip()
                 authorized_accounts.set(TOKENS.get(token, frozenset()))
+            elif TOKENS:
+                body = json.dumps(
+                    {"error": "Authorization: Bearer <token> required"}
+                ).encode()
+                await send({
+                    "type": "http.response.start",
+                    "status": 401,
+                    "headers": [
+                        (b"content-type", b"application/json"),
+                        (b"content-length", str(len(body)).encode()),
+                    ],
+                })
+                await send({"type": "http.response.body", "body": body})
+                return
         await self.app(scope, receive, send)
 
 # ── FastMCP server ──────────────────────────────────────────────────────────────

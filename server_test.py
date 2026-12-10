@@ -898,32 +898,49 @@ def run_tests():
     finally:
         set_auth(None)
 
-    # TokenAuthMiddleware: maps the Bearer token onto the ContextVar.
+    # TokenAuthMiddleware: maps the Bearer token onto the ContextVar; when a
+    # token config is set, a request without a Bearer token gets a 401 and
+    # the app is never reached.
     import asyncio
 
     async def probe(scope_headers):
         seen = []
+        sent = []
         async def inner(scope, receive, send):
             seen.append(server.authorized_accounts.get())
+        async def send(message):
+            sent.append(message)
         app = server.TokenAuthMiddleware(inner)
         scope = {"type": "http", "headers": scope_headers}
-        await app(scope, None, None)
-        return seen[0]
+        await app(scope, None, send)
+        status = next((m["status"] for m in sent if m["type"] == "http.response.start"), None)
+        return (seen[0] if seen else None), status
 
     orig_tokens = server.TOKENS
     server.TOKENS = {"tok-a": frozenset({"work"})}
     try:
         set_auth(None)
         got = asyncio.run(probe([(b"authorization", b"Bearer tok-a")]))
-        assert_eq("known token -> authorized set", got, frozenset({"work"}))
+        assert_eq("known token -> authorized set", got, (frozenset({"work"}), None))
         got = asyncio.run(probe([(b"authorization", b"bearer TOK-A")]))
-        assert_true("case-insensitive scheme, exact token", got == frozenset())
+        assert_true("case-insensitive scheme, exact token",
+                    got == (frozenset(), None))
         got = asyncio.run(probe([(b"authorization", b"Bearer nope")]))
-        assert_eq("unknown token -> empty set", got, frozenset())
+        assert_eq("unknown token -> empty set", got, (frozenset(), None))
         got = asyncio.run(probe([]))
-        assert_eq("no Authorization -> open (None)", got, None)
+        assert_eq("no Authorization -> 401, app not reached", got, (None, 401))
         got = asyncio.run(probe([(b"authorization", b"Basic abc")]))
-        assert_eq("non-Bearer scheme -> open (None)", got, None)
+        assert_eq("non-Bearer scheme -> 401, app not reached", got, (None, 401))
+    finally:
+        server.TOKENS = orig_tokens
+        set_auth(None)
+
+    # No token config: token-less requests stay open access.
+    server.TOKENS = {}
+    try:
+        set_auth(None)
+        got = asyncio.run(probe([]))
+        assert_eq("no config, no Authorization -> open (None)", got, (None, None))
     finally:
         server.TOKENS = orig_tokens
         set_auth(None)

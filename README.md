@@ -84,7 +84,7 @@ By default the server serves one mail account (the env-var credentials) to every
 
 Clients send the token as `Authorization: Bearer <token>` on the MCP requests. The token is read when the client opens its session (the `initialize` request) and authorizes that whole session: every tool call in it must name an account from the token's list (via the `account` argument; the default is `default`), otherwise the tool returns an error like `token not authorized for account 'default' (authorized: ['work'])`. An unknown token is authorized for nothing.
 
-**Backward compatibility:** with no config set, there are no tokens and every client gets open access to the env-var account — exactly today's behavior. A client that connects without a token keeps open access even when a config is set.
+**Backward compatibility:** with no config set, there are no tokens and every client gets open access to the env-var account — exactly today's behavior. Once a config with tokens is set, a Bearer token is **required**: requests without one are rejected with `401 Unauthorized`, so only clients holding one of the config's tokens can reach the account.
 
 `connect_check` (the startup healthcheck) verifies the `default` account's IMAP login, as before.
 
