@@ -112,15 +112,24 @@ def _account_creds(account: str) -> dict:
 
 
 def _resolve_account(requested: str | None = None) -> str:
-    """Check `requested` (default "default") against the session's token.
+    """Resolve and check the account against the session's token.
+
+    An explicit `requested` is used as-is. When none is given, a token that
+    authorizes exactly one account resolves to it (so the user never has to
+    name the account); otherwise it falls back to "default".
 
     No token (None) = open access — only possible when no token config is
     set, since the middleware rejects token-less requests otherwise.
     With a token, the account must be in its authorized set, else
     PermissionError.
     """
-    account = requested or "default"
     auth = authorized_accounts.get()
+    if requested:
+        account = requested
+    elif auth is not None and len(auth) == 1:
+        account = next(iter(auth))
+    else:
+        account = "default"
     if auth is not None and account not in auth:
         raise PermissionError(
             f"token not authorized for account {account!r} "

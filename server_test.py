@@ -878,23 +878,37 @@ def run_tests():
         assert_eq("no token: any account open", server._resolve_account("work"), "work")
         set_auth(frozenset({"work"}))
         assert_eq("token: authorized account ok", server._resolve_account("work"), "work")
+        # No account param + a token that authorizes exactly one account
+        # resolves to that account, so the user never has to name it.
+        assert_eq("token: no param -> single authorized account",
+                  server._resolve_account(None), "work")
         try:
             server._resolve_account("default")
             assert_eq("token: unauthorized raises", "no error", "PermissionError")
         except PermissionError as e:
             assert_eq("token: unauthorized raises", "PermissionError", "PermissionError")
             assert_true("error names the account", "default" in str(e))
+        # No account param + a token authorizing several accounts falls back
+        # to "default", which is not authorized -> denied.
+        set_auth(frozenset({"work", "other"}))
         try:
-            server._resolve_account(None)  # no account param -> default -> denied
-            assert_eq("token: missing account denied", "no error", "PermissionError")
+            server._resolve_account(None)
+            assert_eq("token: no param, multi-account -> default denied",
+                      "no error", "PermissionError")
         except PermissionError:
-            assert_eq("token: missing account denied", "PermissionError", "PermissionError")
+            assert_eq("token: no param, multi-account -> default denied",
+                      "PermissionError", "PermissionError")
         set_auth(frozenset())  # unknown token: authorized for nothing
         try:
             server._resolve_account("work")
             assert_eq("unknown token: nothing authorized", "no error", "PermissionError")
         except PermissionError:
             assert_eq("unknown token: nothing authorized", "PermissionError", "PermissionError")
+        try:
+            server._resolve_account(None)  # no param -> default -> denied
+            assert_eq("unknown token: no param denied", "no error", "PermissionError")
+        except PermissionError:
+            assert_eq("unknown token: no param denied", "PermissionError", "PermissionError")
     finally:
         set_auth(None)
 
@@ -947,13 +961,25 @@ def run_tests():
 
     # Tools honor the gate before touching IMAP.
     with with_fake(FakeIMAP(uids=[105])) as f:
-        set_auth(frozenset({"work"}))
+        # No account param + a multi-account token -> falls back to "default",
+        # which is not authorized: the gate fires before any IMAP command.
+        set_auth(frozenset({"work", "other"}))
         try:
             server.list_messages()
             assert_eq("gated tool raises", "no error", "PermissionError")
         except PermissionError:
             assert_eq("gated tool raises", "PermissionError", "PermissionError")
         assert_true("no IMAP command issued", f.commands == [])
+        # No account param + a token authorizing exactly one account resolves
+        # to that account and reaches IMAP.
+        orig_accounts3 = server.ACCOUNTS
+        server.ACCOUNTS = {"work": {"imap_user": "w@icloud.com"}}
+        try:
+            set_auth(frozenset({"work"}))
+            msgs = server.list_messages()
+            assert_eq("no param -> single authorized account", len(msgs), 1)
+        finally:
+            server.ACCOUNTS = orig_accounts3
         set_auth(None)
         msgs = server.list_messages(account="default")
         assert_eq("open access works with account param", len(msgs), 1)
