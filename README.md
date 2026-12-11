@@ -62,6 +62,28 @@ All settings are environment variables:
 iCloud does not accept your normal account password for IMAP/SMTP. Create one at
 <https://appleid.apple.com> → **Sign-in and Security → App-Specific Passwords**, and use it for `IMAP_PASSWORD` (and `SMTP_PASSWORD`, which defaults to the IMAP one).
 
+## Gmail
+
+Accounts whose `imap_host` is `imap.gmail.com` get the **Gmail dialect**: native labels (`X-GM-LABELS`, where one message carries many labels at once — no per-label copies), junk is the Gmail-managed `[Gmail] Spam` folder, and archive removes the `\Inbox` label (the message leaves `[Gmail] Inbox` and stays in `[Gmail] All Mail`). Every other account keeps the generic IMAP behavior above (iCloud-style label mailboxes, `Junk`/`Archive` folders).
+
+- **App password.** Gmail requires 2-Step Verification for IMAP/SMTP. Create an app password at <https://myaccount.google.com/apppasswords> and use it for `imap_password` / `smtp_password`.
+- **Account entry.** A multi-account config with an iCloud account (env-var style) and a Gmail account:
+
+  ```json
+  {
+    "accounts": {
+      "icloud": { "imap_user": "you@icloud.com", "imap_password": "xxxx" },
+      "gmail":  { "imap_host": "imap.gmail.com", "smtp_host": "smtp.gmail.com",
+                  "imap_user": "you@gmail.com", "imap_password": "yyyy" }
+    },
+    "tokens": { "tok-you": ["icloud", "gmail"] }
+  }
+  ```
+
+  `smtp_host` must be set on the Gmail entry — the default is iCloud's SMTP host.
+- **Multi-user.** Give each person a token that authorizes only their accounts; each person's MCP client config carries their Bearer token. Isolation is enforced by the token: a user with no token gets nothing.
+- **Labels.** Created top-level (no nesting via `create_folder`). The `[Gmail]` / `[GoogleMail]` system folders are Gmail-managed and cannot be created or deleted.
+
 ## Multi-account & token access
 
 By default the server serves one mail account (the env-var credentials) to every client. To authorize different clients for different accounts, set a JSON config via `MAIL_CONFIG_FILE` (path) or `MAIL_CONFIG` (inline JSON):

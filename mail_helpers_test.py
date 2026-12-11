@@ -13,6 +13,7 @@ from mail_helpers import (
     parse_status_unseen,
     parse_fetch_stream,
     parse_fetch_payload,
+    parse_label_list,
     rebuild_fetch_stream,
     parse_headers,
     make_snippet,
@@ -137,6 +138,21 @@ def run_tests():
     pfo = parse_fetch_payload(parse_fetch_stream(rebuild_fetch_stream(flags_only))[0]["payload"])
     assert_eq("flags-only uid", pfo["uid"], 9)
     assert_eq("flags-only flags", pfo["flags"], ["\\Seen"])
+
+    # ── parse_label_list ──
+    print("\nparse_label_list:")
+    assert_eq("atoms", parse_label_list(b"\\Inbox Important"),
+              ["\\Inbox", "Important"])
+    assert_eq("quoted with space", parse_label_list(b'"Muy Importante" foo'),
+              ["Muy Importante", "foo"])
+    assert_eq("escaped quote", parse_label_list(b'"a\\"b"'), ['a"b'])
+    assert_eq("escaped backslash", parse_label_list(b'"a\\\\b"'), ["a\\b"])
+    assert_eq("empty -> []", parse_label_list(b""), [])
+    assert_eq("whitespace-only -> []", parse_label_list(b"   "), [])
+    assert_eq("whitespace-padded", parse_label_list(b"  \\Inbox  foo  "),
+              ["\\Inbox", "foo"])
+    assert_eq("str input", parse_label_list('\\Inbox "Muy Importante"'),
+              ["\\Inbox", "Muy Importante"])
 
     # ── parse_headers ──
     print("\nparse_headers:")

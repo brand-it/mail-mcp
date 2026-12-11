@@ -446,6 +446,265 @@ class FakeIMAPStore:
         self.commands.append(("logout",))
 
 
+class FakeGmailStore:
+    """Stateful IMAP fake modeling Gmail: one message pool, labels as folders.
+
+    message = {"uid": int, "message_id": str, "subject": str, "text": str,
+               "labels": set[str], "seen": bool, "flagged": bool}
+    - UIDs are stable across labels (Gmail quirk: the same uid in every
+      label the message carries) — unlike FakeIMAPStore's per-folder uids.
+    - Folders: INBOX + [Gmail] system folders + user labels;
+      "[Gmail] All Mail" holds every message but is not a label.
+    - X-GM-LABELS reports system labels as special-use flags
+      (\\Inbox, \\Sent, \\Drafts, \\Junk, \\Trash) and user labels by name
+      (quoted when they contain spaces).
+    - STORE ±X-GM-LABELS adds/removes labels; COPY/MOVE add/remove the
+      target/source label (uid kept); DELETE removes the label everywhere.
+    """
+    SYSTEM = {
+        "INBOX": "\\Inbox",
+        "[Gmail] Sent": "\\Sent",
+        "[Gmail] Drafts": "\\Drafts",
+        "[Gmail] Spam": "\\Junk",
+        "[Gmail] Trash": "\\Trash",
+    }
+    ALL_MAIL = "[Gmail] All Mail"
+
+    def __init__(self, messages=None, user_labels=None):
+        if messages is None:
+            messages = {
+                105: {"uid": 105, "message_id": "<m105@example.com>", "subject": "Hello",
+                      "text": "Hello body.", "labels": {"INBOX"},
+                      "seen": False, "flagged": False},
+                106: {"uid": 106, "message_id": "<m106@example.com>", "subject": "World",
+                      "text": "World body.", "labels": {"INBOX", "Taxes"},
+                      "seen": False, "flagged": False},
+                107: {"uid": 107, "message_id": "<m107@example.com>", "subject": "Tax doc",
+                      "text": "Tax body.", "labels": {"Taxes"},
+                      "seen": False, "flagged": False},
+            }
+        if user_labels is None:
+            user_labels = {"Taxes"}
+        self.messages = messages
+        self.user_labels = set(user_labels)
+        self.selected = None
+        self.commands = []
+
+    # ── helpers ──
+
+    def _folders(self):
+        return set(self.SYSTEM) | self.user_labels | {self.ALL_MAIL}
+
+    def _msgs(self):
+        if self.selected == self.ALL_MAIL:
+            return list(self.messages.values())
+        if self.selected is None:
+            return []
+        return [m for m in self.messages.values() if self.selected in m["labels"]]
+
+    def _find(self, uid):
+        return next((m for m in self._msgs() if m["uid"] == uid), None)
+
+    def _flags_of(self, m):
+        flags = []
+        if m.get("seen"):
+            flags.append("\\Seen")
+        if m.get("flagged"):
+            flags.append("\\Flagged")
+        return flags
+
+    def _header_of(self, m):
+        return (f"From: sender@example.com\r\nSubject: {m['subject']}\r\n"
+                f"Message-Id: {m['message_id']}\r\n").encode()
+
+    def _read_header_of(self, m):
+        return (f"From: sender@example.com\r\nSubject: {m['subject']}\r\n"
+                f"Message-Id: {m['message_id']}\r\n"
+                f"Content-Type: text/plain; charset=us-ascii\r\n").encode()
+
+    def _label_astings(self, m):
+        out = []
+        for label in sorted(m["labels"]):
+            if label in self.SYSTEM:
+                out.append(self.SYSTEM[label])
+            elif " " in label:
+                out.append(self._quote(label).decode())
+            else:
+                out.append(label)
+        return out
+
+    def _label_to_folder(self, label):
+        for folder, flag in self.SYSTEM.items():
+            if flag == label:
+                return folder
+        return label
+
+    def _quote(self, arg):
+        if isinstance(arg, str):
+            arg = arg.encode()
+        arg = arg.replace(b"\\", b"\\\\").replace(b'"', b'\\"')
+        return b'"' + arg + b'"'
+
+    def _unquote(self, arg):
+        s = arg.decode() if isinstance(arg, bytes) else arg
+        if s.startswith('"') and s.endswith('"'):
+            s = s[1:-1].replace('\\"', '"').replace("\\\\", "\\")
+        return s
+
+    # ── imaplib plumbing the server relies on ──
+
+    def _simple_command(self, name, *args):
+        if name.upper() == "UID" and args[0].upper() in ("COPY", "MOVE"):
+            return self._uid_copy_move(args[0].upper(), args[1], args[2])
+        raise AssertionError(f"unexpected _simple_command: {name} {args}")
+
+    def _uid_copy_move(self, sub, uid, quoted_target):
+        self.commands.append(("uid", sub, uid, self._unquote(quoted_target)))
+        uid = int(uid)
+        target = self._unquote(quoted_target)
+        if self.selected is None:
+            raise AssertionError(f"{sub} issued with no selected folder")
+        msg = self._find(uid)
+        if msg is None:
+            return ("NO", [b"[NONEXISTENT] no such message"])
+        if target not in self._folders():
+            return ("NO", [b"[NONEXISTENT] Mailbox does not exist"])
+        msg["labels"].add(target)
+        if sub == "MOVE":
+            msg["labels"].discard(self.selected)
+        return ("OK", [None])
+
+    # ── imaplib API ──
+
+    def select(self, folder, readonly=False):
+        self.commands.append(("select", folder, readonly))
+        if folder not in self._folders():
+            self.selected = None
+            return ("NO", [b"[NONEXISTENT] Mailbox does not exist"])
+        self.selected = folder
+        return ("OK", [str(len(self._msgs())).encode()])
+
+    def list(self):
+        self.commands.append(("list",))
+        names = list(self.SYSTEM.keys()) + [self.ALL_MAIL] + sorted(self.user_labels)
+        lines = []
+        for name in names:
+            q = name.replace("\\", "\\\\").replace('"', '\\"')
+            lines.append(f'() "/" "{q}"'.encode())
+        return ("OK", lines)
+
+    def create(self, name):
+        self.commands.append(("create", name))
+        if name in self._folders():
+            return ("NO", [b"[ALREADYEXISTS] Mailbox already exists"])
+        self.user_labels.add(name)
+        return ("OK", [b"CREATE completed"])
+
+    def delete(self, name):
+        self.commands.append(("delete", name))
+        if name not in self.user_labels:
+            return ("NO", [b"[NONEXISTENT] Mailbox does not exist"])
+        self.user_labels.discard(name)
+        for m in self.messages.values():
+            m["labels"].discard(name)
+        return ("OK", [b"DELETE completed"])
+
+    def status(self, name, items):
+        self.commands.append(("status", name, items))
+        if name == self.ALL_MAIL:
+            n = len(self.messages)
+        elif name in self._folders():
+            n = len([m for m in self.messages.values() if name in m["labels"]])
+        else:
+            n = 0
+        return ("OK", [f"(EXISTS {n} UNSEEN 0)".encode()])
+
+    def uid(self, cmd, *args):
+        cmd = cmd.upper()
+        if cmd == "STORE" and len(args) >= 3 and args[1] in ("+X-GM-LABELS", "-X-GM-LABELS"):
+            self.commands.append(("uid", "STORE", args[0], args[1], args[2][1:-1]))
+        else:
+            self.commands.append(("uid", cmd) + args)
+        if cmd == "SEARCH":
+            criteria = args[1:]
+            msgs = self._msgs()
+            if "HEADER" in criteria:
+                i = criteria.index("HEADER")
+                field = criteria[i + 1].lower().replace("-", "_")
+                value = criteria[i + 2].strip('"')
+                matches = [m["uid"] for m in msgs if m.get(field) == value]
+            elif criteria[-1] == "ALL":
+                matches = [m["uid"] for m in msgs]
+            else:
+                raise AssertionError(f"unsupported SEARCH criteria: {criteria}")
+            return ("OK", [b" ".join(str(u).encode() for u in matches)] if matches else [None])
+        uid = int(args[0])
+        if cmd == "FETCH":
+            spec = args[1]
+            m = self._find(uid)
+            if spec == "(UID)":
+                if m is None:
+                    return ("OK", [None])
+                return ("OK", [f"1 (UID {uid} FLAGS ({' '.join(self._flags_of(m))}))".encode()])
+            if spec == "X-GM-LABELS":
+                if m is None:
+                    return ("OK", [None])
+                astings = " ".join(self._label_astings(m))
+                return ("OK", [f"1 (UID {uid} X-GM-LABELS ({astings}))".encode()])
+            if spec == "BODY.PEEK[HEADER]":
+                if m is None:
+                    return ("OK", [None])
+                hdr = self._header_of(m)
+                return ("OK", [(f"1 (UID {uid} FLAGS () BODY[HEADER] {{{len(hdr)}}}".encode(), hdr), b")"])
+            if "<0.500>" in spec or "<0:500>" in spec:
+                entries = [(i + 1, mm["uid"], self._flags_of(mm), self._header_of(mm),
+                            mm["text"].encode()) for i, mm in enumerate(self._msgs())]
+                return ("OK", build_fetch_data(entries))
+            if "BODY.PEEK[TEXT]<0." in spec:
+                if m is None:
+                    return ("OK", [None])
+                hdr = self._read_header_of(m)
+                txt = m["text"].encode()
+                return ("OK", [
+                    (f"1 (UID {uid} FLAGS () BODY[HEADER] {{{len(hdr)}}}".encode(), hdr),
+                    (f" BODY[TEXT]<0> {{{len(txt)}}}".encode(), txt),
+                    b")",
+                ])
+            raise AssertionError(f"unexpected FETCH spec: {spec!r}")
+        if cmd == "STORE":
+            op, flags = args[1], args[2]
+            m = self._find(uid)
+            if m is None:
+                return ("NO", [b"[NONEXISTENT] no such message"])
+            if op in ("+FLAGS", "-FLAGS"):
+                flag = flags.strip("() ")
+                if flag == "\\Seen":
+                    m["seen"] = (op == "+FLAGS")
+                elif flag == "\\Flagged":
+                    m["flagged"] = (op == "+FLAGS")
+                else:
+                    raise AssertionError(f"unsupported STORE flag: {flags!r}")
+                return ("OK", [f"1 (UID {uid} FLAGS ({' '.join(self._flags_of(m))}))".encode()])
+            if op in ("+X-GM-LABELS", "-X-GM-LABELS"):
+                inner = flags[1:-1]
+                for name in inner.split():
+                    folder = self._label_to_folder(self._unquote(name))
+                    if op == "+X-GM-LABELS":
+                        m["labels"].add(folder)
+                    else:
+                        m["labels"].discard(folder)
+                return ("OK", [None])
+            raise AssertionError(f"unexpected STORE op: {op!r}")
+        raise AssertionError(f"unexpected uid command: {cmd} {args}")
+
+    def expunge(self):
+        self.commands.append(("expunge",))
+        return ("OK", [None])
+
+    def logout(self):
+        self.commands.append(("logout",))
+
+
 class FakeSMTP:
     def __init__(self, host, port, timeout=None):
         self.host, self.port = host, port
@@ -1264,6 +1523,262 @@ def run_tests():
             assert_eq("transient empty: non-empty folder survives", "RuntimeError", "RuntimeError")
             assert_true("error says not empty", "not empty" in str(e))
     assert_true("guard consumed the transient search", fake.transient_searches_left == 0)
+
+    # ── Gmail dialect ──
+    print("\nGmail dialect:")
+
+    # 1. provider detection
+    assert_eq("provider: gmail host", server._provider("imap.gmail.com"), "gmail")
+    assert_eq("provider: case-insensitive", server._provider("IMAP.GMAIL.COM"), "gmail")
+    assert_eq("provider: icloud host", server._provider("imap.mail.me.com"), "default")
+    assert_eq("provider: empty host", server._provider(""), "default")
+
+    # 2. account composition
+    orig_accounts_g = server.ACCOUNTS
+    server.ACCOUNTS = {"gmail": {"imap_host": "imap.gmail.com", "imap_user": "me@gmail.com"}}
+    try:
+        assert_eq("composition: gmail", 
+                  server._provider(server._account_creds("gmail")["imap_host"]), "gmail")
+        assert_eq("composition: default stays default",
+                  server._provider(server._account_creds("default")["imap_host"]), "default")
+    finally:
+        server.ACCOUNTS = orig_accounts_g
+
+    # 3-7: write tools against a Gmail account (the default account's host is
+    # Gmail's, so the dialect is active).
+    orig_host_g = server.IMAP_HOST
+    server.IMAP_HOST = "imap.gmail.com"
+    try:
+        # ── add_labels ──
+        print("\nGmail add_labels:")
+        fake = FakeGmailStore()
+        with with_fake(fake) as f:
+            out = server.add_labels(105, ["Notes"])
+        assert_eq("result", out, {"uid": 105, "folder": "INBOX",
+                                  "added": ["Notes"], "already_labeled": []})
+        assert_true("105 carries Notes", "Notes" in fake.messages[105]["labels"])
+        assert_true("Notes is a user label", "Notes" in fake.user_labels)
+        assert_eq("uid kept", fake.messages[105]["uid"], 105)
+        assert_true("105 still in INBOX", "INBOX" in fake.messages[105]["labels"])
+        assert_eq("command contract", f.commands, [
+            ("select", "INBOX", False),
+            ("uid", "FETCH", "105", "(UID)"),
+            ("uid", "FETCH", "105", "X-GM-LABELS"),
+            ("list",),
+            ("create", "Notes"),
+            ("uid", "STORE", "105", "+X-GM-LABELS", '"Notes"'),
+            ("logout",),
+        ])
+
+        # Idempotent: pre-labeled -> already, no STORE.
+        fake = FakeGmailStore(messages={
+            105: {"uid": 105, "message_id": "<m105@example.com>", "subject": "Hello",
+                  "text": "Hello body.", "labels": {"INBOX", "Notes"},
+                  "seen": False, "flagged": False},
+        }, user_labels={"Notes"})
+        with with_fake(fake) as f:
+            out = server.add_labels(105, ["Notes"])
+        assert_eq("idempotent result", out, {"uid": 105, "folder": "INBOX",
+                                             "added": [], "already_labeled": ["Notes"]})
+        assert_true("idempotent: no STORE",
+                    not any(c[0] == "uid" and c[1] == "STORE" for c in f.commands))
+
+        # Multi: one already, one new.
+        fake = FakeGmailStore()
+        with with_fake(fake):
+            out = server.add_labels(106, ["Taxes", "Notes"])
+        assert_eq("multi already", out["already_labeled"], ["Taxes"])
+        assert_eq("multi added", out["added"], ["Notes"])
+        assert_true("106 carries both", {"Taxes", "Notes"} <= fake.messages[106]["labels"])
+
+        # INBOX mapping: INBOX -> \Inbox, no CREATE.
+        fake = FakeGmailStore()
+        with with_fake(fake) as f:
+            out = server.add_labels(107, ["INBOX"], folder="Taxes")
+        assert_eq("INBOX mapping added", out["added"], ["INBOX"])
+        assert_true("INBOX mapping: no CREATE",
+                    not any(c[0] == "create" for c in f.commands))
+        assert_true("INBOX mapping: STORE \Inbox",
+                    any(c == ("uid", "STORE", "107", "+X-GM-LABELS", '"\\\\Inbox"')
+                        for c in f.commands))
+        assert_true("107 gains INBOX", "INBOX" in fake.messages[107]["labels"])
+
+        # Missing message.
+        fake = FakeGmailStore()
+        with with_fake(fake):
+            try:
+                server.add_labels(999, ["Notes"])
+                assert_eq("add_labels missing raises", "no error", "RuntimeError")
+            except RuntimeError as e:
+                assert_eq("add_labels missing raises", "RuntimeError", "RuntimeError")
+                assert_true("error names the uid", "999" in str(e))
+
+        # ── remove_labels ──
+        print("\nGmail remove_labels:")
+        fake = FakeGmailStore()
+        with with_fake(fake) as f:
+            out = server.remove_labels(106, ["Taxes", "Nope"])
+        assert_eq("result", out, {"uid": 106, "folder": "INBOX",
+                                  "removed": ["Taxes"], "not_labeled": ["Nope"]})
+        assert_true("106 loses Taxes", "Taxes" not in fake.messages[106]["labels"])
+        assert_true("no expunge", not any(c == ("expunge",) for c in f.commands))
+        assert_true("106 still in INBOX", "INBOX" in fake.messages[106]["labels"])
+
+        fake = FakeGmailStore()
+        with with_fake(fake):
+            try:
+                server.remove_labels(999, ["Taxes"])
+                assert_eq("remove_labels missing raises", "no error", "RuntimeError")
+            except RuntimeError as e:
+                assert_eq("remove_labels missing raises", "RuntimeError", "RuntimeError")
+                assert_true("error names the uid", "999" in str(e))
+
+        # ── move_to_junk ──
+        print("\nGmail move_to_junk:")
+        fake = FakeGmailStore()
+        with with_fake(fake) as f:
+            out = server.move_to_junk(105)
+        assert_eq("result", out, {"moved": True, "uid": 105, "from": "INBOX",
+                                  "to": "[Gmail] Spam"})
+        assert_eq("105 labels", fake.messages[105]["labels"], {"[Gmail] Spam"})
+        assert_true("no create", not any(c[0] == "create" for c in f.commands))
+
+        # ── archive_message ──
+        print("\nGmail archive_message:")
+        fake = FakeGmailStore()
+        with with_fake(fake) as f:
+            out = server.archive_message(105)
+        assert_eq("result", out, {"moved": True, "uid": 105, "from": "INBOX",
+                                  "to": "[Gmail] All Mail"})
+        assert_true("105 loses INBOX", "INBOX" not in fake.messages[105]["labels"])
+        assert_true("STORE -X-GM-LABELS \Inbox",
+                    any(c == ("uid", "STORE", "105", "-X-GM-LABELS", '"\\\\Inbox"')
+                        for c in f.commands))
+        assert_true("no create", not any(c[0] == "create" for c in f.commands))
+
+        # Not in INBOX.
+        fake = FakeGmailStore()
+        with with_fake(fake) as f:
+            out = server.archive_message(107, folder="Taxes")
+        assert_eq("not in inbox result", out, {"moved": False, "uid": 107,
+                                               "from": "Taxes", "to": "Taxes",
+                                               "reason": "message is not in [Gmail] Inbox; nothing to archive"})
+        assert_true("no STORE", not any(c[0] == "uid" and c[1] == "STORE" for c in f.commands))
+
+        # Keeps other labels.
+        fake = FakeGmailStore()
+        with with_fake(fake):
+            out = server.archive_message(106)
+        assert_eq("keeps other: moved", out["moved"], True)
+        assert_true("keeps Taxes", "Taxes" in fake.messages[106]["labels"])
+        assert_true("loses INBOX", "INBOX" not in fake.messages[106]["labels"])
+
+        # ── create_folder / delete_folder ──
+        print("\nGmail create_folder / delete_folder:")
+        fake = FakeGmailStore()
+        with with_fake(fake):
+            try:
+                server.create_folder("[Gmail] Foo")
+                assert_eq("create [Gmail] raises", "no error", "ValueError")
+            except ValueError:
+                assert_eq("create [Gmail] raises", "ValueError", "ValueError")
+            try:
+                server.create_folder("[GoogleMail] X")
+                assert_eq("create [GoogleMail] raises", "no error", "ValueError")
+            except ValueError:
+                assert_eq("create [GoogleMail] raises", "ValueError", "ValueError")
+            try:
+                server.delete_folder("[Gmail] Spam")
+                assert_eq("delete [Gmail] Spam raises", "no error", "ValueError")
+            except ValueError:
+                assert_eq("delete [Gmail] Spam raises", "ValueError", "ValueError")
+            try:
+                server.delete_folder("INBOX")
+                assert_eq("delete INBOX raises", "no error", "ValueError")
+            except ValueError:
+                assert_eq("delete INBOX raises", "ValueError", "ValueError")
+
+        fake = FakeGmailStore()
+        with with_fake(fake):
+            server.create_folder("Scratch")
+            out = server.delete_folder("Scratch")
+        assert_eq("create+delete Scratch", out, {"deleted": "Scratch"})
+
+        fake = FakeGmailStore()
+        with with_fake(fake):
+            try:
+                server.delete_folder("Taxes")  # holds 106 and 107
+                assert_eq("non-empty raises", "no error", "RuntimeError")
+            except RuntimeError as e:
+                assert_eq("non-empty raises", "RuntimeError", "RuntimeError")
+                assert_true("error says not empty", "not empty" in str(e))
+    finally:
+        server.IMAP_HOST = orig_host_g
+
+    # 8. read path against the [Gmail] tree (no code changes — coverage only)
+    print("\nGmail read path:")
+    GMAIL_LIST_LINES = [b'() "/" "INBOX"', b'() "/" "[Gmail] Sent"',
+                        b'() "/" "[Gmail] Drafts"', b'() "/" "[Gmail] Spam"',
+                        b'() "/" "[Gmail] Trash"', b'() "/" "[Gmail] All Mail"',
+                        b'() "/" "Taxes"']
+    fake = FakeIMAP(list_lines=GMAIL_LIST_LINES, unseen={"INBOX": 2})
+    with with_fake(fake):
+        folders = server.list_folders()
+    assert_eq("seven folders", len(folders), 7)
+    assert_true("includes All Mail", "[Gmail] All Mail" in [x["name"] for x in folders])
+    assert_eq("INBOX unread",
+              next(x["unread"] for x in folders if x["name"] == "INBOX"), 2)
+
+    fake = FakeIMAP(uids=[105, 106, 107])
+    with with_fake(fake):
+        msgs = server.list_messages()
+    assert_eq("list_messages uids", [m["uid"] for m in msgs], [107, 106, 105])
+
+    fake = FakeIMAP(uids=[105, 106])
+    with with_fake(fake):
+        results = server.search_messages(subject="invoice")
+    assert_eq("search_messages uids", [m["uid"] for m in results], [106, 105])
+
+    fake = FakeIMAP()
+    with with_fake(fake):
+        msg = server.read_message(105)
+    assert_eq("read_message uid", msg["uid"], 105)
+    assert_eq("read_message subject", msg["subject"], "Hello")
+    assert_true("read_message body", "plain body" in msg["body"])
+
+    fake = FakeIMAPStore(folders={"INBOX": [
+        {"uid": 105, "message_id": "<m105@example.com>", "subject": "Hello"}],
+        "[Gmail] Spam": [
+            {"uid": 501, "message_id": "<s501@example.com>", "subject": "Spam"}]})
+    with with_fake(fake):
+        out = server.mark_read(501, folder="[Gmail] Spam")
+    assert_eq("mark_read in bracket folder",
+              out, {"uid": 501, "folder": "[Gmail] Spam", "read": True})
+    assert_true("flag set on bracket-folder message", fake.folders["[Gmail] Spam"][0]["seen"])
+
+    fake = FakeIMAPStore(folders={"INBOX": [
+        {"uid": 105, "message_id": "<m105@example.com>", "subject": "Hello"}],
+        "[Gmail] Spam": [
+            {"uid": 501, "message_id": "<s501@example.com>", "subject": "Spam"}]})
+    with with_fake(fake):
+        out = server.star(501, folder="[Gmail] Spam")
+    assert_eq("star in bracket folder",
+              out, {"uid": 501, "folder": "[Gmail] Spam", "starred": True})
+    assert_true("flag set on bracket-folder message", fake.folders["[Gmail] Spam"][0]["flagged"])
+
+    # send_message with a Gmail account's SMTP creds.
+    orig_smtp_g = server.smtplib.SMTP
+    orig_accounts_g2 = server.ACCOUNTS
+    server.smtplib.SMTP = FakeSMTP
+    server.ACCOUNTS = {"gmail": {"smtp_user": "me@gmail.com", "smtp_password": "gmpw"}}
+    try:
+        with with_fake(FakeIMAP()):
+            server.send_message(to=["a@example.com"], subject="Hi", body="x", account="gmail")
+        fake_smtp = FakeSMTP.last
+        assert_eq("gmail smtp login", fake_smtp.logged_in, ("me@gmail.com", "gmpw"))
+    finally:
+        server.smtplib.SMTP = orig_smtp_g
+        server.ACCOUNTS = orig_accounts_g2
 
     # ── tool registration ──
     print("\ntool registration:")

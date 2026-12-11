@@ -18,6 +18,7 @@ from mail_helpers import (
     parse_status_unseen,
     parse_fetch_stream,
     parse_fetch_payload,
+    parse_label_list,
     rebuild_fetch_stream,
     parse_headers,
     make_snippet,
@@ -79,6 +80,61 @@ def load_mail_config() -> tuple[dict, dict]:
 
 
 ACCOUNTS, TOKENS = load_mail_config()
+
+# ── Provider dialect ──────────────────────────────────────────────────────────
+
+# Accounts whose IMAP host is Gmail's get the Gmail dialect; every other
+# host keeps today's (iCloud-flavored) behavior exactly.
+GMAIL_IMAP_HOST = "imap.gmail.com"
+# Gmail-managed system folders: reserved, created and managed by Gmail.
+GMAIL_RESERVED_PREFIXES = ("[Gmail]", "[GoogleMail]")
+# The INBOX label as Gmail reports it in X-GM-LABELS.
+GMAIL_INBOX_LABEL = "\\Inbox"
+GMAIL_SPAM_FOLDER = "[Gmail] Spam"
+GMAIL_ALL_MAIL = "[Gmail] All Mail"
+
+
+def _provider(imap_host: str) -> str:
+    """'gmail' for Gmail's IMAP host, 'default' for everything else."""
+    return "gmail" if (imap_host or "").lower() == GMAIL_IMAP_HOST else "default"
+
+
+def _gmail_label_name(name: str) -> str:
+    """The X-GM-LABELS form of a user-supplied label name (INBOX -> \\Inbox)."""
+    return GMAIL_INBOX_LABEL if name.upper() == "INBOX" else name
+
+
+def _gmail_label_set(client, uid: int) -> set[str]:
+    """The message's labels via FETCH X-GM-LABELS (Gmail's IMAP extension).
+
+    System labels come back as special-use flags (\\Inbox, \\Sent, ...);
+    user labels as names. Raises RuntimeError when the message is missing.
+    """
+    status, data = client.uid("FETCH", str(uid), "X-GM-LABELS")
+    if status != "OK":
+        raise RuntimeError(f"FETCH X-GM-LABELS failed: {data}")
+    if not data or data[0] is None:
+        raise RuntimeError(f"Message not found: uid {uid}")
+    records = parse_fetch_stream(rebuild_fetch_stream(data))
+    if not records:
+        raise RuntimeError(f"Message not found: uid {uid}")
+    payload = parse_fetch_payload(records[0]["payload"])
+    return set(parse_label_list(payload["items"].get("X-GM-LABELS", b"")))
+
+
+def _store_gmail_labels(client, uid: int, labels: list[str], add: bool) -> None:
+    """UID STORE ±X-GM-LABELS — Gmail's label extension.
+
+    Gmail treats labels as folders and exposes them as the X-GM-LABELS
+    attribute: one message carries many labels at once, and STORE
+    adds/removes them without copying the message (see
+    developers.google.com/workspace/gmail/imap/imap-extensions).
+    """
+    op = "+X-GM-LABELS" if add else "-X-GM-LABELS"
+    names = " ".join(x.decode("ascii") for x in (client._quote(l) for l in labels))
+    status, data = client.uid("STORE", str(uid), op, f"({names})")
+    if status != "OK":
+        raise RuntimeError(f"STORE {op} failed for uid {uid}: {data}")
 
 # ── Accounts & token auth ──────────────────────────────────────────────────────
 
@@ -837,11 +893,13 @@ def add_labels(
 ) -> dict:
     """Add labels to a message.
 
-    iCloud has no native labels: each label is a mailbox holding a copy of
-    the message (the model iCloud's own web UI uses for labels). A message
-    carries a label when a copy of it is in the label's mailbox, so one
-    message can carry several labels. Label mailboxes are created on first
-    use; adding a label the message already has is a no-op.
+    Gmail accounts use native X-GM-LABELS: one message carries many labels at
+    once, added with UID STORE +X-GM-LABELS (no copies). Every other account
+    keeps the iCloud model — each label is a mailbox holding a copy of the
+    message (the model iCloud's own web UI uses for labels). A message
+    carries a label when a copy of it is in the label's mailbox. Label
+    mailboxes are created on first use; adding a label the message already
+    has is a no-op.
 
     Args:
         uid: The message UID (from list_messages / search_messages).
@@ -858,6 +916,24 @@ def add_labels(
         raise ValueError("labels: at least one label is required")
     clean = [_validate_folder_name(l, "label") for l in labels]
     account = _resolve_account(account)
+    provider = _provider(_account_creds(account)["imap_host"])
+    if provider == "gmail":
+        with imap_session(account) as client:
+            _select(client, folder, readonly=False)
+            _check_message_exists(client, folder, uid)
+            current = _gmail_label_set(client, uid)
+            gm = {n: _gmail_label_name(n) for n in clean}
+            to_add = [n for n in clean if gm[n] not in current]
+            already = [n for n in clean if gm[n] in current]
+            if to_add:
+                existing = _existing_folders(client)
+                for name in to_add:
+                    if gm[name] != GMAIL_INBOX_LABEL:
+                        _ensure_folder(client, name, existing)
+                for name in to_add:
+                    _store_gmail_labels(client, uid, [gm[name]], add=True)
+        logger.info(f"Added labels {to_add} to message {uid} in {folder} (already: {already})")
+        return {"uid": uid, "folder": folder, "added": to_add, "already_labeled": already}
     with imap_session(account) as client:
         _select(client, folder)
         message_id = _message_id_of(client, folder, uid)
@@ -884,11 +960,13 @@ def remove_labels(
     folder: str = DEFAULT_FOLDER,
     account: str | None = None,
 ) -> dict:
-    """Remove labels from a message: delete its copies from the label mailboxes.
+    """Remove labels from a message.
 
-    The message itself (in `folder`) is untouched. Removing a label the
-    message does not have is a no-op; all copies are removed when a label
-    mailbox holds several.
+    Gmail accounts use native X-GM-LABELS: labels are removed with
+    UID STORE -X-GM-LABELS (the message is not copied or deleted). Every
+    other account keeps the iCloud model — the message's copies are deleted
+    from the label mailboxes (all of them, if duplicated); the original is
+    untouched. Removing a label the message does not have is a no-op.
 
     Args:
         uid: The message UID (from list_messages / search_messages).
@@ -904,6 +982,19 @@ def remove_labels(
         raise ValueError("labels: at least one label is required")
     clean = [_validate_folder_name(l, "label") for l in labels]
     account = _resolve_account(account)
+    provider = _provider(_account_creds(account)["imap_host"])
+    if provider == "gmail":
+        with imap_session(account) as client:
+            _select(client, folder, readonly=False)
+            _check_message_exists(client, folder, uid)
+            current = _gmail_label_set(client, uid)
+            gm = {n: _gmail_label_name(n) for n in clean}
+            to_remove = [n for n in clean if gm[n] in current]
+            not_labeled = [n for n in clean if gm[n] not in current]
+            for name in to_remove:
+                _store_gmail_labels(client, uid, [gm[name]], add=False)
+        logger.info(f"Removed labels {to_remove} from message {uid} in {folder} (absent: {not_labeled})")
+        return {"uid": uid, "folder": folder, "removed": to_remove, "not_labeled": not_labeled}
     with imap_session(account) as client:
         _select(client, folder)
         message_id = _message_id_of(client, folder, uid)
@@ -964,8 +1055,13 @@ def move_message(
 
 @mcp.tool()
 def archive_message(uid: int, folder: str = DEFAULT_FOLDER, account: str | None = None) -> dict:
-    """Archive a message: move it to the "Archive" folder (created when the
-    account has none).
+    """Archive a message.
+
+    Gmail accounts remove the \\Inbox label (UID STORE -X-GM-LABELS): the
+    message leaves [Gmail] Inbox and stays in [Gmail] All Mail (plus any
+    other labels) — exactly what Gmail's own archive button does. Every
+    other account moves it to the "Archive" folder, created when the
+    account has none.
 
     Args:
         uid: The message UID (from list_messages / search_messages).
@@ -974,14 +1070,36 @@ def archive_message(uid: int, folder: str = DEFAULT_FOLDER, account: str | None 
             "default" account).
 
     Returns:
-        {"moved": True, "uid", "from", "to"}.
+        {"moved": True, "uid", "from", "to"} — or, on Gmail, a message that
+        is not in [Gmail] Inbox comes back with moved: False and a reason.
     """
+    account = _resolve_account(account)
+    provider = _provider(_account_creds(account)["imap_host"])
+    if provider == "gmail":
+        # Gmail archive = remove the \Inbox label: the message leaves
+        # [Gmail] Inbox and stays in [Gmail] All Mail (plus any other labels)
+        # — exactly what Gmail's own archive button does. The alternative,
+        # moving to a user "Archive" label, would leave the message carrying
+        # that label: not native archive semantics.
+        with imap_session(account) as client:
+            _select(client, folder, readonly=False)
+            _check_message_exists(client, folder, uid)
+            if GMAIL_INBOX_LABEL not in _gmail_label_set(client, uid):
+                return {"moved": False, "uid": uid, "from": folder, "to": folder,
+                        "reason": "message is not in [Gmail] Inbox; nothing to archive"}
+            _store_gmail_labels(client, uid, [GMAIL_INBOX_LABEL], add=False)
+        logger.info(f"Archived message {uid} (removed \\Inbox label in {folder})")
+        return {"moved": True, "uid": uid, "from": folder, "to": GMAIL_ALL_MAIL}
     return _move_to_standard(uid, "Archive", folder, account, "archived")
 
 
 @mcp.tool()
 def move_to_junk(uid: int, folder: str = DEFAULT_FOLDER, account: str | None = None) -> dict:
-    """Move a message to the "Junk" folder (created when the account has none).
+    """Move a message to junk.
+
+    Gmail accounts move it to the Gmail-managed [Gmail] Spam folder (always
+    exists: no folder creation). Every other account moves it to the "Junk"
+    folder, created when the account has none.
 
     Args:
         uid: The message UID (from list_messages / search_messages).
@@ -992,12 +1110,19 @@ def move_to_junk(uid: int, folder: str = DEFAULT_FOLDER, account: str | None = N
     Returns:
         {"moved": True, "uid", "from", "to"}.
     """
-    return _move_to_standard(uid, "Junk", folder, account, "junked")
+    account = _resolve_account(account)
+    provider = _provider(_account_creds(account)["imap_host"])
+    # [Gmail] Spam is Gmail-managed and always exists: no folder creation.
+    target = GMAIL_SPAM_FOLDER if provider == "gmail" else "Junk"
+    return _move_to_standard(uid, target, folder, account, "junked")
 
 
 @mcp.tool()
 def create_folder(name: str, account: str | None = None) -> dict:
     """Create a new mail folder (also used to pre-create a label mailbox).
+
+    Gmail accounts: labels are created top-level; the [Gmail] / [GoogleMail]
+    system folders are Gmail-managed and cannot be created.
 
     Args:
         name: Folder name — no '/' or '\\'.
@@ -1009,6 +1134,9 @@ def create_folder(name: str, account: str | None = None) -> dict:
     """
     name = _validate_folder_name(name)
     account = _resolve_account(account)
+    provider = _provider(_account_creds(account)["imap_host"])
+    if provider == "gmail" and name.startswith(GMAIL_RESERVED_PREFIXES):
+        raise ValueError(f"folder {name!r} is Gmail-managed and cannot be created")
     with imap_session(account) as client:
         status, data = client.create(name)
         if status != "OK":
@@ -1021,7 +1149,9 @@ def create_folder(name: str, account: str | None = None) -> dict:
 def delete_folder(name: str, account: str | None = None) -> dict:
     """Delete an empty mail folder (e.g. a label that is no longer used).
 
-    Refuses to delete INBOX or a folder that still holds messages.
+    Refuses to delete INBOX or a folder that still holds messages. Gmail
+    accounts: the [Gmail] / [GoogleMail] system folders are Gmail-managed and
+    cannot be deleted.
 
     Args:
         name: Folder name.
@@ -1032,9 +1162,12 @@ def delete_folder(name: str, account: str | None = None) -> dict:
         {"deleted": name}.
     """
     name = _validate_folder_name(name)
+    account = _resolve_account(account)
+    provider = _provider(_account_creds(account)["imap_host"])
+    if provider == "gmail" and name.startswith(GMAIL_RESERVED_PREFIXES):
+        raise ValueError(f"folder {name!r} is Gmail-managed and cannot be deleted")
     if name.upper() == "INBOX":
         raise ValueError("INBOX cannot be deleted")
-    account = _resolve_account(account)
     with imap_session(account) as client:
         _select(client, name)
         uids = _search_uids_settled(client, name, ["ALL"])

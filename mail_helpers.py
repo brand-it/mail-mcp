@@ -197,6 +197,46 @@ def parse_fetch_payload(payload: bytes) -> dict:
     return {"uid": uid, "flags": flags, "items": items}
 
 
+def parse_label_list(raw: bytes | str) -> list[str]:
+    """X-GM-LABELS content -> label names (ASTRINGs: atoms or quoted strings).
+
+    e.g. b'\\Inbox "Muy Importante" foo' -> ["\\Inbox", "Muy Importante", "foo"].
+    Empty / whitespace-only input -> [].
+    """
+    if isinstance(raw, bytes):
+        raw = raw.decode("ascii", "replace")
+    labels: list[str] = []
+    i = 0
+    n = len(raw)
+    while i < n:
+        c = raw[i]
+        if c in " \t\r\n":
+            i += 1
+            continue
+        if c == '"':
+            q = i + 1
+            buf: list[str] = []
+            while q < n:
+                ch = raw[q]
+                if ch == "\\" and q + 1 < n:
+                    buf.append(raw[q + 1])
+                    q += 2
+                    continue
+                if ch == '"':
+                    break
+                buf.append(ch)
+                q += 1
+            labels.append("".join(buf))
+            i = q + 1
+            continue
+        j = i
+        while j < n and raw[j] not in " \t\r\n":
+            j += 1
+        labels.append(raw[i:j])
+        i = j
+    return labels
+
+
 # ── Message headers ────────────────────────────────────────────────────────────
 
 HEADER_FIELDS = ("From", "To", "Cc", "Subject", "Date", "Message-Id")

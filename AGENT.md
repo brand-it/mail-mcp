@@ -41,13 +41,13 @@ Mail servers (iCloud)  ──  a named folder (default INBOX)
 | `mark_read` | `uid` | + `folder`, `unread` flag (default marks read). Writable select + `UID STORE +FLAGS/-FLAGS (\Seen)`. Returns `{uid, folder, read}`. |
 | `star` | `uid` | + `folder`, `starred` flag (default stars). Writable select + `UID STORE +FLAGS/-FLAGS (\Flagged)`. Returns `{uid, folder, starred}`. |
 | `send_message` | `to`, `subject`, `body` | `cc`/`bcc` optional, `html` flag. STARTTLS on 587. Returns `{sent, message_id, to, cc}`. |
-| `add_labels` | `uid`, `labels` | + `folder`. Labels are per-label mailboxes holding a copy of the message (iCloud's label model). Label mailboxes are created on first use; re-adding is a no-op. Returns `{uid, folder, added, already_labeled}`. |
-| `remove_labels` | `uid`, `labels` | + `folder`. Deletes the message's copies from the label mailboxes (all of them, if duplicated); the original is untouched. Returns `{uid, folder, removed, not_labeled}`. |
+| `add_labels` | `uid`, `labels` | + `folder`. iCloud: labels are per-label mailboxes holding a copy of the message; label mailboxes are created on first use; re-adding is a no-op. Gmail: native `X-GM-LABELS` (one message in many labels, no copies). Returns `{uid, folder, added, already_labeled}`. |
+| `remove_labels` | `uid`, `labels` | + `folder`. iCloud: deletes the message's copies from the label mailboxes (all of them, if duplicated); the original is untouched. Gmail: removes via `X-GM-LABELS`. Returns `{uid, folder, removed, not_labeled}`. |
 | `move_message` | `uid`, `to_folder` | + `folder`. `UID MOVE` to an existing folder (the target must exist — `create_folder` first). Returns `{moved, uid, from, to}`. |
-| `archive_message` | `uid` | + `folder`. Move to "Archive", created when the account has none. |
-| `move_to_junk` | `uid` | + `folder`. Move to "Junk", created when the account has none. |
-| `create_folder` | `name` | CREATE a mailbox. Fails when it exists. |
-| `delete_folder` | `name` | DELETE an empty mailbox (refuses INBOX and non-empty folders; e.g. dropping a label). |
+| `archive_message` | `uid` | + `folder`. iCloud: move to "Archive", created when the account has none. Gmail: remove the `\Inbox` label (the message stays in `[Gmail] All Mail`). |
+| `move_to_junk` | `uid` | + `folder`. iCloud: move to "Junk", created when the account has none. Gmail: move to the Gmail-managed `[Gmail] Spam`. |
+| `create_folder` | `name` | CREATE a mailbox. Fails when it exists. Gmail: `[Gmail]`/`[GoogleMail]` names are refused. |
+| `delete_folder` | `name` | DELETE an empty mailbox (refuses INBOX and non-empty folders; e.g. dropping a label). Gmail: `[Gmail]`/`[GoogleMail]` names are refused. |
 
 All tools also take `account` (optional, default `default`) — the mail account to use; gated by the session's Bearer token when one was presented (see Data flow).
 
@@ -113,6 +113,17 @@ Run locally: `pip install -r requirements.txt` then run each script. CI runs the
 - **`MOVE` works although not advertised.** iCloud's CAPABILITY omits MOVE (RFC 6852), but `UID MOVE` is implemented and verified; the move tools use it (atomic, one round trip).
 - **Deletes lag.** `STORE \Deleted` + `EXPUNGE` works, but iCloud's push-service sync means a fresh connection sees the removal only after ~5–10 s. Don't verify a removal in the same connection the write ran in.
 - **Searches lag after a burst of writes.** iCloud's push-service sync means a mailbox's `UID SEARCH` can report 0 messages for ~5–10 s right after a burst of moves, even though `STATUS` reports the true count (observed 2026-12-09: `list_messages` returning `[]` for INBOX and Archive right after archiving 25 messages, while `list_folders` still reported the real unread count). `list_messages`, `search_messages` and the `delete_folder` guard settle `SETTLE_DELAY` (1.5 s) and re-issue the SEARCH once when it comes back empty for a folder whose `EXISTS` is non-zero; a still-empty result is returned as-is. At most one extra SEARCH + one STATUS per call — no polling.
+
+## Gmail (imap.gmail.com)
+
+Accounts whose `imap_host` is `imap.gmail.com` (case-insensitive) get the **Gmail dialect**; every other host keeps the iCloud-flavored behavior above exactly. There is no config surface for the dialect — it is keyed off the resolved account's `imap_host` (`_provider` in `server.py`).
+
+- **Labels are `X-GM-LABELS`, not mailboxes.** Read via `UID FETCH <uid> X-GM-LABELS` (the label set arrives as ASTRINGs: system labels as special-use flags `\Inbox`, `\Sent`, `\Drafts`, `\Junk`, `\Trash`; user labels by name, quoted when they contain a space). Written via `UID STORE <uid> +X-GM-LABELS / -X-GM-LABELS (label …)` — Gmail's documented IMAP extension (<https://developers.google.com/workspace/gmail/imap/imap-extensions>). One message carries many labels at once; there are no per-label copies, so `add_labels`/`remove_labels` never COPY/EXPUNGE.
+- **UIDs are stable across labels.** The same UID in every label a message carries — unlike iCloud's per-folder UIDs, where a copy gets a fresh UID in the target. `add_labels`/`remove_labels`/`archive_message` act on the message's UID directly.
+- **Archive removes the `\Inbox` label.** That is the native Gmail archive: the message leaves `[Gmail] Inbox` and stays in `[Gmail] All Mail` (plus any other labels). The alternative — moving to a user "Archive" label — would leave the message carrying that label, which is not native archive semantics. Archiving a message that is not in `[Gmail] Inbox` is a no-op (`moved: False`).
+- **Junk is `[Gmail] Spam`.** Gmail-managed and always exists, so `move_to_junk` moves there without creating a folder.
+- **`[Gmail]` / `[GoogleMail]` are reserved.** `create_folder` and `delete_folder` refuse names with these prefixes (Gmail manages those folders). `[Gmail] All Mail` holds every message but is not a label.
+- **Tests.** `FakeGmailStore` in `server_test.py` models the label-as-folder tree (one message pool, labels as folders, stable UIDs, `X-GM-LABELS` FETCH/STORE, COPY/MOVE as label add/remove); the canned `GMAIL_LIST_LINES` covers the read path against the `[Gmail]` tree.
 
 ## How to verify a change
 
