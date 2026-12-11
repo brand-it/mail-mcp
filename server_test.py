@@ -1115,16 +1115,50 @@ def run_tests():
     finally:
         os.unlink(tf_path)
 
-    # _account_creds: default = env vars; config override merges; unknown errors.
+    # _account_creds: default = env vars; non-default accounts must set all
+    # credential fields; unknown errors.
     orig_accounts = server.ACCOUNTS
-    server.ACCOUNTS = {"work": {"imap_user": "w@icloud.com", "imap_password": "wpw"}}
+    server.ACCOUNTS = {
+        "work": {"imap_user": "w@icloud.com", "imap_password": "wpw",
+                 "smtp_user": "w@icloud.com", "smtp_password": "wpw"},
+    }
     try:
         c = server._account_creds("default")
         assert_eq("default creds from env", (c["imap_user"], c["imap_password"]),
                   (server.IMAP_USER, server.IMAP_PASSWORD))
         c = server._account_creds("work")
         assert_eq("work user overridden", c["imap_user"], "w@icloud.com")
-        assert_eq("work smtp falls back to env", c["smtp_user"], server.SMTP_USER)
+        assert_eq("work smtp from entry", c["smtp_user"], "w@icloud.com")
+        assert_eq("work smtp host falls back to env", c["smtp_host"], server.SMTP_HOST)
+        # A non-default account missing a credential field fails naming the
+        # field — no silent fallback to the default account's login.
+        server.ACCOUNTS["work"] = {"imap_user": "w@icloud.com", "imap_password": "wpw"}
+        try:
+            server._account_creds("work")
+            assert_eq("missing smtp_user raises", "no error", "ValueError")
+        except ValueError as e:
+            assert_eq("missing smtp_user raises", "ValueError", "ValueError")
+            assert_true("error names the account", "work" in str(e))
+            assert_true("error names the field", "smtp_user" in str(e))
+        # Live config shape: both accounts fully specified still loads.
+        server.ACCOUNTS = {
+            "brandt": {"imap_user": "b@icloud.com", "imap_password": "bpw",
+                       "smtp_user": "b@icloud.com", "smtp_password": "bpw"},
+            "gmail": {"imap_user": "g@gmail.com", "imap_password": "gpw",
+                      "imap_host": "imap.gmail.com", "smtp_host": "smtp.gmail.com",
+                      "smtp_user": "g@gmail.com", "smtp_password": "gpw"},
+        }
+        c = server._account_creds("brandt")
+        assert_eq("live shape: brandt loads", c["imap_user"], "b@icloud.com")
+        c = server._account_creds("gmail")
+        assert_eq("live shape: gmail loads", c["smtp_host"], "smtp.gmail.com")
+        # A "default" entry keeps the env-var fallback (it overrides the
+        # env-var account, not a second one).
+        server.ACCOUNTS = {"default": {"imap_user": "d@icloud.com"}}
+        c = server._account_creds("default")
+        assert_eq("default entry overrides user", c["imap_user"], "d@icloud.com")
+        assert_eq("default entry keeps env password", c["imap_password"],
+                  server.IMAP_PASSWORD)
         try:
             server._account_creds("nope")
             assert_eq("unknown account raises", "no error", "ValueError")
@@ -1239,7 +1273,8 @@ def run_tests():
         # No account param + a token authorizing exactly one account resolves
         # to that account and reaches IMAP.
         orig_accounts3 = server.ACCOUNTS
-        server.ACCOUNTS = {"work": {"imap_user": "w@icloud.com"}}
+        server.ACCOUNTS = {"work": {"imap_user": "w@icloud.com", "imap_password": "wpw",
+                                    "smtp_user": "w@icloud.com", "smtp_password": "wpw"}}
         try:
             set_auth(frozenset({"work"}))
             msgs = server.list_messages()
@@ -1258,7 +1293,8 @@ def run_tests():
     orig_smtp2 = server.smtplib.SMTP
     orig_accounts2 = server.ACCOUNTS
     server.smtplib.SMTP = FakeSMTP
-    server.ACCOUNTS = {"work": {"smtp_user": "w@icloud.com", "smtp_password": "wpw"}}
+    server.ACCOUNTS = {"work": {"imap_user": "w@icloud.com", "imap_password": "wpw",
+                                "smtp_user": "w@icloud.com", "smtp_password": "wpw"}}
     try:
         server.send_message(to=["a@example.com"], subject="Hi", body="x", account="work")
         fake_smtp = FakeSMTP.last
@@ -1542,7 +1578,9 @@ def run_tests():
 
     # 2. account composition
     orig_accounts_g = server.ACCOUNTS
-    server.ACCOUNTS = {"gmail": {"imap_host": "imap.gmail.com", "imap_user": "me@gmail.com"}}
+    server.ACCOUNTS = {"gmail": {"imap_host": "imap.gmail.com", "imap_user": "me@gmail.com",
+                                 "imap_password": "gpw", "smtp_user": "me@gmail.com",
+                                 "smtp_password": "gpw"}}
     try:
         assert_eq("composition: gmail", 
                   server._provider(server._account_creds("gmail")["imap_host"]), "gmail")
@@ -1821,7 +1859,8 @@ def run_tests():
     orig_smtp_g = server.smtplib.SMTP
     orig_accounts_g2 = server.ACCOUNTS
     server.smtplib.SMTP = FakeSMTP
-    server.ACCOUNTS = {"gmail": {"smtp_user": "me@gmail.com", "smtp_password": "gmpw"}}
+    server.ACCOUNTS = {"gmail": {"imap_user": "me@gmail.com", "imap_password": "gpw",
+                                 "smtp_user": "me@gmail.com", "smtp_password": "gmpw"}}
     try:
         with with_fake(FakeIMAP()):
             server.send_message(to=["a@example.com"], subject="Hi", body="x", account="gmail")

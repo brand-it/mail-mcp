@@ -150,12 +150,24 @@ authorized_accounts: contextvars.ContextVar[frozenset | None] = \
     contextvars.ContextVar("mail_authorized_accounts", default=None)
 
 
+# Credential fields a non-default account entry must set itself. They never
+# fall back to the env-var values: those belong to the default account, and
+# for a different-provider account the fallback would log into the other
+# provider as the default account's user (e.g. smtp.gmail.com rejecting the
+# iCloud user). Host/port fields still fall back — a second same-provider
+# account legitimately omits them.
+_CREDENTIAL_FIELDS = ("imap_user", "imap_password", "smtp_user", "smtp_password")
+
+
 def _account_creds(account: str) -> dict:
     """Credentials for an account id: env-var values, config overrides.
 
     "default" is always the env-var account; any other id must be defined in
-    the config's `accounts` map. Missing fields fall back to the env-var
-    values, so {"imap_user", "imap_password"} is a complete override.
+    the config's `accounts` map and must set every credential field
+    (imap_user, imap_password, smtp_user, smtp_password) — a missing one
+    raises a ValueError naming it, since falling back to the env-var values
+    would use the default account's login. Host/port fields (imap_host,
+    imap_port, smtp_host, smtp_port) still fall back to the env-var values.
     """
     creds = {
         "imap_host": IMAP_HOST, "imap_port": IMAP_PORT,
@@ -163,10 +175,20 @@ def _account_creds(account: str) -> dict:
         "smtp_host": SMTP_HOST, "smtp_port": SMTP_PORT,
         "smtp_user": SMTP_USER, "smtp_password": SMTP_PASSWORD,
     }
-    if account in ACCOUNTS:
-        creds.update(ACCOUNTS[account])
-    elif account != "default":
-        raise ValueError(f"unknown account {account!r}")
+    if account not in ACCOUNTS:
+        if account != "default":
+            raise ValueError(f"unknown account {account!r}")
+        return creds
+    entry = ACCOUNTS[account]
+    if account != "default":
+        for field in _CREDENTIAL_FIELDS:
+            if not entry.get(field):
+                raise ValueError(
+                    f"account {account!r} is missing {field!r}: non-default "
+                    f"accounts must set all of {', '.join(_CREDENTIAL_FIELDS)} "
+                    f"(they never fall back to the env-var values)"
+                )
+    creds.update(entry)
     return creds
 
 

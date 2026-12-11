@@ -67,20 +67,23 @@ iCloud does not accept your normal account password for IMAP/SMTP. Create one at
 Accounts whose `imap_host` is `imap.gmail.com` get the **Gmail dialect**: native labels (`X-GM-LABELS`, where one message carries many labels at once — no per-label copies), junk is the Gmail-managed `[Gmail] Spam` folder, and archive removes the `\Inbox` label (the message leaves `[Gmail] Inbox` and stays in `[Gmail] All Mail`). Every other account keeps the generic IMAP behavior above (iCloud-style label mailboxes, `Junk`/`Archive` folders).
 
 - **App password.** Gmail requires 2-Step Verification for IMAP/SMTP. Create an app password at <https://myaccount.google.com/apppasswords> and use it for `imap_password` / `smtp_password`.
+- **Empty labels persist.** Gmail auto-creates a label as a persistent empty mailbox when `STORE +X-GM-LABELS` adds a label that has never existed; removing it from the last message leaves the empty label in the namespace. The dialect deliberately does not auto-delete it — it may be a user-created label. Drop it with `delete_folder` if you want it gone.
 - **Account entry.** A multi-account config with an iCloud account (env-var style) and a Gmail account:
 
   ```json
   {
     "accounts": {
-      "icloud": { "imap_user": "you@icloud.com", "imap_password": "xxxx" },
+      "icloud": { "imap_user": "you@icloud.com", "imap_password": "xxxx",
+                  "smtp_user": "you@icloud.com", "smtp_password": "xxxx" },
       "gmail":  { "imap_host": "imap.gmail.com", "smtp_host": "smtp.gmail.com",
-                  "imap_user": "you@gmail.com", "imap_password": "yyyy" }
+                  "imap_user": "you@gmail.com", "imap_password": "yyyy",
+                  "smtp_user": "you@gmail.com", "smtp_password": "yyyy" }
     },
     "tokens": { "tok-you": ["icloud", "gmail"] }
   }
   ```
 
-  `smtp_host` must be set on the Gmail entry — the default is iCloud's SMTP host.
+  `smtp_host` must be set on the Gmail entry — the default is iCloud's SMTP host. All four credential fields must be set on each account entry (they never fall back to the env-var values, which belong to the `default` account).
 - **Multi-user.** Give each person a token that authorizes only their accounts; each person's MCP client config carries their Bearer token. Isolation is enforced by the token: a user with no token gets nothing.
 - **Labels.** Created top-level (no nesting via `create_folder`). The `[Gmail]` / `[GoogleMail]` system folders are Gmail-managed and cannot be created or deleted.
 
@@ -92,7 +95,7 @@ By default the server serves one mail account (the env-var credentials) to every
 {
   "accounts": {
     "work":     { "imap_user": "work@icloud.com",  "imap_password": "xxxx", "smtp_user": "work@icloud.com",  "smtp_password": "xxxx" },
-    "personal": { "imap_user": "personal@icloud.com", "imap_password": "yyyy" }
+    "personal": { "imap_user": "personal@icloud.com", "imap_password": "yyyy", "smtp_user": "personal@icloud.com", "smtp_password": "yyyy" }
   },
   "tokens": {
     "tok-work":     ["work"],
@@ -101,7 +104,7 @@ By default the server serves one mail account (the env-var credentials) to every
 }
 ```
 
-- **`accounts`** — account id → credentials. Any field may be omitted; it falls back to the matching env-var value, so `{"imap_user", "imap_password"}` is a complete entry. The env-var account is always available as `default` (an `accounts` entry named `default` overrides it).
+- **`accounts`** — account id → credentials. The credential fields (`imap_user`, `imap_password`, `smtp_user`, `smtp_password`) must all be set on every account entry — they never fall back to the env-var values, which belong to the `default` account (falling back would log into the other provider as the default account's user). The host/port fields (`imap_host`, `imap_port`, `smtp_host`, `smtp_port`) may be omitted; they fall back to the matching env-var value, so a second same-provider account only needs its credentials. The env-var account is always available as `default` (an `accounts` entry named `default` overrides it).
 - **`tokens`** — Bearer token → list of account ids the client may use.
 
 Clients send the token as `Authorization: Bearer <token>` on the MCP requests. The token is read when the client opens its session (the `initialize` request) and authorizes that whole session: every tool call in it must name an account from the token's list (via the `account` argument; the default is `default`), otherwise the tool returns an error like `token not authorized for account 'default' (authorized: ['work'])`. An unknown token is authorized for nothing.
