@@ -15,6 +15,7 @@ from contextlib import contextmanager
 sys.path.insert(0, ".")
 
 import server
+from mail_helpers import parse_label_list
 
 
 # ── Canned IMAP data ───────────────────────────────────────────────────────────
@@ -686,9 +687,10 @@ class FakeGmailStore:
                     raise AssertionError(f"unsupported STORE flag: {flags!r}")
                 return ("OK", [f"1 (UID {uid} FLAGS ({' '.join(self._flags_of(m))}))".encode()])
             if op in ("+X-GM-LABELS", "-X-GM-LABELS"):
-                inner = flags[1:-1]
-                for name in inner.split():
-                    folder = self._label_to_folder(self._unquote(name))
+                # The label set is an ASTRING list: parse it (a quoted label
+                # may contain spaces) instead of splitting on whitespace.
+                for name in parse_label_list(flags[1:-1]):
+                    folder = self._label_to_folder(name)
                     if op == "+X-GM-LABELS":
                         m["labels"].add(folder)
                     else:
@@ -1603,6 +1605,42 @@ def run_tests():
                         for c in f.commands))
         assert_true("107 gains INBOX", "INBOX" in fake.messages[107]["labels"])
 
+        # Spaced label: the quoted ASTRING round trip (FETCH parses it back
+        # into the label set; STORE parses the quoted name in the fake).
+        fake = FakeGmailStore(messages={
+            108: {"uid": 108, "message_id": "<m108@example.com>", "subject": "Muy",
+                  "text": "Muy body.", "labels": {"INBOX", "Muy Importante"},
+                  "seen": False, "flagged": False},
+        }, user_labels={"Muy Importante"})
+        with with_fake(fake):
+            out = server.remove_labels(108, ["Muy Importante"])
+        assert_eq("spaced label removed", out["removed"], ["Muy Importante"])
+        assert_true("spaced label gone", "Muy Importante" not in fake.messages[108]["labels"])
+
+        fake = FakeGmailStore()
+        with with_fake(fake):
+            out = server.add_labels(105, ["Home Care"])
+        assert_eq("spaced label added", out["added"], ["Home Care"])
+        assert_true("spaced label created", "Home Care" in fake.user_labels)
+        assert_true("spaced label on message", "Home Care" in fake.messages[105]["labels"])
+
+        # Non-ASCII label survives the quote/decode round trip.
+        fake = FakeGmailStore()
+        with with_fake(fake):
+            out = server.add_labels(105, ["Café"])
+        assert_eq("unicode label added", out["added"], ["Café"])
+        assert_true("unicode label on message", "Café" in fake.messages[105]["labels"])
+
+        # Gmail-managed label names are refused before any IMAP command.
+        fake = FakeGmailStore()
+        with with_fake(fake):
+            try:
+                server.add_labels(105, ["[Gmail] Spam"])
+                assert_eq("add reserved label raises", "no error", "ValueError")
+            except ValueError:
+                assert_eq("add reserved label raises", "ValueError", "ValueError")
+        assert_true("reserved label: no IMAP command", fake.commands == [])
+
         # Missing message.
         fake = FakeGmailStore()
         with with_fake(fake):
@@ -1642,6 +1680,14 @@ def run_tests():
                                   "to": "[Gmail] Spam"})
         assert_eq("105 labels", fake.messages[105]["labels"], {"[Gmail] Spam"})
         assert_true("no create", not any(c[0] == "create" for c in f.commands))
+        assert_true("no list (target always exists)",
+                    not any(c == ("list",) for c in f.commands))
+        assert_eq("command contract", f.commands, [
+            ("select", "INBOX", False),
+            ("uid", "FETCH", "105", "(UID)"),
+            ("uid", "MOVE", "105", "[Gmail] Spam"),
+            ("logout",),
+        ])
 
         # ── archive_message ──
         print("\nGmail archive_message:")

@@ -131,7 +131,10 @@ def _store_gmail_labels(client, uid: int, labels: list[str], add: bool) -> None:
     developers.google.com/workspace/gmail/imap/imap-extensions).
     """
     op = "+X-GM-LABELS" if add else "-X-GM-LABELS"
-    names = " ".join(x.decode("ascii") for x in (client._quote(l) for l in labels))
+    # _quote encodes with the client's active charset (utf-8): decode it back
+    # so imaplib re-encodes the STORE arg on the way out (non-ASCII labels
+    # like "Café" must survive the round trip).
+    names = " ".join(x.decode("utf-8") for x in (client._quote(l) for l in labels))
     status, data = client.uid("STORE", str(uid), op, f"({names})")
     if status != "OK":
         raise RuntimeError(f"STORE {op} failed for uid {uid}: {data}")
@@ -495,15 +498,18 @@ def _store_flag(client, uid: int, flag: str, add: bool) -> None:
 
 
 def _move_to_standard(uid: int, target: str, folder: str, account: str | None,
-                      action: str) -> dict:
+                      action: str, create_if_missing: bool = True) -> dict:
     """Move a message to a standard mailbox (Archive / Junk), creating it
-    when the account has none. Shared by archive_message / move_to_junk."""
+    when the account has none. Shared by archive_message / move_to_junk.
+    create_if_missing=False skips the LIST + CREATE round trip when the
+    target is server-managed and always exists (Gmail's [Gmail] Spam)."""
     account = _resolve_account(account)
     with imap_session(account) as client:
         _select(client, folder, readonly=False)
         _check_message_exists(client, folder, uid)
-        existing = _existing_folders(client)
-        _ensure_folder(client, target, existing)
+        if create_if_missing:
+            existing = _existing_folders(client)
+            _ensure_folder(client, target, existing)
         _uid_move(client, uid, target)
     logger.info(f"{action}: moved message {uid} from {folder} to {target}")
     return {"moved": True, "uid": uid, "from": folder, "to": target}
@@ -918,6 +924,10 @@ def add_labels(
     account = _resolve_account(account)
     provider = _provider(_account_creds(account)["imap_host"])
     if provider == "gmail":
+        if any(n.startswith(GMAIL_RESERVED_PREFIXES) for n in clean):
+            raise ValueError(
+                "labels with the [Gmail]/[GoogleMail] prefix are Gmail-managed "
+                "and cannot be added (use move_to_junk / archive_message)")
         with imap_session(account) as client:
             _select(client, folder, readonly=False)
             _check_message_exists(client, folder, uid)
@@ -1112,9 +1122,12 @@ def move_to_junk(uid: int, folder: str = DEFAULT_FOLDER, account: str | None = N
     """
     account = _resolve_account(account)
     provider = _provider(_account_creds(account)["imap_host"])
-    # [Gmail] Spam is Gmail-managed and always exists: no folder creation.
-    target = GMAIL_SPAM_FOLDER if provider == "gmail" else "Junk"
-    return _move_to_standard(uid, target, folder, account, "junked")
+    if provider == "gmail":
+        # [Gmail] Spam is Gmail-managed and always exists: no folder creation,
+        # no LIST round trip.
+        return _move_to_standard(uid, GMAIL_SPAM_FOLDER, folder, account,
+                                 "junked", create_if_missing=False)
+    return _move_to_standard(uid, "Junk", folder, account, "junked")
 
 
 @mcp.tool()
