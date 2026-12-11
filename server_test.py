@@ -225,7 +225,10 @@ class FakeIMAP:
 
     def select(self, folder, readonly=False):
         self.commands.append(("select", folder, readonly))
-        return ("OK", [b"1"])
+        # The SELECT response carries the folder's EXISTS count (the server
+        # reads it from here for the settle logic).
+        count = self.exists.get(folder, len(self.uids))
+        return ("OK", [str(count).encode()])
 
     def list(self):
         self.commands.append(("list",))
@@ -809,8 +812,10 @@ def run_tests():
     assert_true("no FETCH issued", not any(c[0] == "uid" and c[1] == "FETCH" for c in f.commands))
 
     # iCloud's eventual consistency: right after a burst of moves, SEARCH
-    # can transiently report an empty mailbox even though STATUS says it
-    # still holds messages. Settle + one retry returns the real list.
+    # can transiently report an empty mailbox even though the folder still
+    # holds messages. The EXISTS count comes from the SELECT response
+    # (iCloud rejects STATUS with an EXISTS item); settle + one retry
+    # returns the real list.
     sleeps = []
     orig_sleep = server.time.sleep
     server.time.sleep = lambda s: sleeps.append(s)
@@ -823,8 +828,8 @@ def run_tests():
                   [m["uid"] for m in msgs], [107, 106, 105])
         searches = [c for c in f.commands if c[0] == "uid" and c[1] == "SEARCH"]
         assert_eq("transient empty: two searches", len(searches), 2)
-        assert_true("transient empty: STATUS checked for EXISTS",
-                    any(c[0] == "status" and c[1] == "INBOX" for c in f.commands))
+        assert_true("transient empty: no STATUS (EXISTS comes from SELECT)",
+                    not any(c[0] == "status" for c in f.commands))
         assert_eq("settled for SETTLE_DELAY", sleeps, [server.SETTLE_DELAY])
 
         # A genuinely empty folder (EXISTS 0) is returned as-is: no retry.
